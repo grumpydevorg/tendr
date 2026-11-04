@@ -2,8 +2,38 @@
 
 ## Unreleased
 
+### Changed
+
+- **Windows: `start` over SSH fails when the session could not outlive the
+  connection.** Inside a job that forbids breakaway, as an SSH connection's
+  job may, the sidecar stayed in that job and could die with the
+  connection after `start` had reported success. `start` now exits 1 and
+  says why, and `start --replace` leaves the running session alone. tendr
+  knows it runs over SSH by `SSH_CONNECTION`, which every process started
+  from an SSH login inherits. A foreground `run` is not refused: it lasts
+  as long as its caller anyway. A run's own job lets nothing leave, so a
+  `tendr start` inside a run started over SSH is refused too, and says the
+  session would end with the run, unless the run was started with
+  `--env-mode clean` without `--pass-env SSH_CONNECTION`. Outside SSH
+  (Cargo, an IDE, a run), the session stays in such a job as before. Over
+  `--host` this needs a remote `tendr` newer than 0.8.0; 0.8.0 and older
+  start the session inside the job.
+
 ### Fixed
 
+- **Windows: a stop reaches what a child starts at once.** The child was
+  started and then put in its Job Object, so a process it started in that
+  moment could land outside the job, where no stop reached it. The child
+  now starts suspended, is put in the job, and only then runs.
+- **Windows: `kill` without a working sidecar stops the whole run, gently
+  first.** It used to terminate the child alone. It now finds the run by
+  its Job Object (or, from another Windows session, such as an SSH login
+  for a desktop's run, by the child's process tree), sends CTRL_BREAK,
+  waits up to 5 s and ends what is left. It still refuses a PID that now
+  names another process.
+- **Windows: a batch script whose path holds `^` or `%` is refused.** cmd
+  would expand them in the script's own path, which cannot be escaped, so
+  the start fails with an error, as upstream std does after 1.100.
 - A lost startup readiness reply no longer deletes an already-published run
   after its child exits. Metadata and output history survive even when the
   sidecar has already retired the child breadcrumb.

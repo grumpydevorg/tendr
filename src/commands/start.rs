@@ -6,11 +6,11 @@ use tendr::model::ids::{Namespace, SessionName};
 use tendr::model::spec::{
     DependencyBinding, ExecTarget, IoMode, LaunchSpec, RecordingPolicy, StdinMode,
 };
-use tendr::platform::{Current, Platform};
+use tendr::platform::{Current, Platform, SessionLifetime};
 use tendr::session::{self, SessionRoot};
 
 pub fn cmd_start(request: StartRequest) -> anyhow::Result<()> {
-    let (meta, _session) = launch_session(request)?;
+    let (meta, _session) = launch_session(request, SessionLifetime::Detached)?;
 
     let json = serde_json::to_string_pretty(&meta)?;
     outln!("{json}");
@@ -38,6 +38,7 @@ pub fn cmd_start(request: StartRequest) -> anyhow::Result<()> {
 /// Does not print to stdout or call process::exit — callers decide what to do.
 pub(crate) fn launch_session(
     request: StartRequest,
+    lifetime: SessionLifetime,
 ) -> anyhow::Result<(tendr::model::meta::Meta, session::SessionDir)> {
     let namespace = crate::resolve_namespace(request.namespace.clone())?;
     let ready = request.ready_check().map_err(anyhow::Error::msg)?;
@@ -82,6 +83,9 @@ pub(crate) fn launch_session(
 
     // Handle --replace before session creation
     let next_generation = if replace {
+        // A launch the platform will refuse must not replace the running
+        // session first.
+        Current::check_launch(lifetime)?;
         handle_replace(&root, &namespace, &session_name)?
     } else {
         None
@@ -165,7 +169,7 @@ pub(crate) fn launch_session(
         );
     }
 
-    let meta = spawn_and_wait_ready_inner(&session, &launch_spec, &sidecar_environment)?;
+    let meta = spawn_and_wait_ready_inner(&session, &launch_spec, &sidecar_environment, lifetime)?;
     Ok((meta, session))
 }
 
@@ -359,6 +363,7 @@ fn spawn_and_wait_ready_inner(
     session: &session::SessionDir,
     launch_spec: &LaunchSpec,
     environment: &SidecarEnvironment,
+    lifetime: SessionLifetime,
 ) -> anyhow::Result<tendr::model::meta::Meta> {
     // Write launch spec for sidecar to read
     let spec_json = serde_json::to_string_pretty(launch_spec)?;
@@ -369,8 +374,13 @@ fn spawn_and_wait_ready_inner(
 
     // Spawn detached sidecar
     let tendr_bin = std::env::current_exe()?;
-    let sidecar_result =
-        Current::spawn_sidecar(&tendr_bin, session.path(), &write_end, environment);
+    let sidecar_result = Current::spawn_sidecar(
+        &tendr_bin,
+        session.path(),
+        &write_end,
+        environment,
+        lifetime,
+    );
 
     // Close write end in parent -- we only read
     drop(write_end);
