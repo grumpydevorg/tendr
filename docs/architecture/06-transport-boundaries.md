@@ -15,7 +15,7 @@ flowchart TD
     Sidecar -->|output.log append| Session
     Sidecar -->|child_pid / kill markers / breadcrumbs| Session
 
-    Human["human terminal"] -->|Unix socket + attach protocol| Sidecar
+    Human["human terminal"] -->|Unix socket or Windows named pipe + attach protocol| Sidecar
 
     Remote["remote caller"] -->|ssh -T, request on stdin| RemoteCLI["remote tendr CLI"]
     Attach["remote attach"] -->|ssh -T, request then attach frames| RemoteCLI
@@ -33,7 +33,7 @@ flowchart TD
 | `kill_request` | Written by `kill`; read by the sidecar's kill watcher. | `force` and `run_id`; a request for another run is ignored. |
 | `output.log` | Appended by the sidecar, `wrap` and `exec`. Read by `log`, `watch`, `exec` and `events --include-logs`. | JSONL lines tagged `O`, `E` or `A`. |
 | `events/*.jsonl` | Appended by the sidecar, `emit`, `exec`, `wrap` and reconciliation. Read by `events`, `watch` and `query`. | Event envelopes ([07-event-protocol.md](07-event-protocol.md)). |
-| PTY attach socket | Unix socket under `~/.tendr/sockets`, found through `a.sock.path`. | The attach protocol: `MSG_HELLO`, `MSG_DATA`, `MSG_RESIZE`, `MSG_DETACH` and others ([04-pty-lane.md](04-pty-lane.md)). |
+| PTY attach endpoint | Unix socket under `~/.tendr/sockets`, or on Windows an owner-only named pipe `\\.\pipe\tendr-attach-<hash>`; found through `a.sock.path` either way. | The attach protocol: `MSG_HELLO`, `MSG_DATA`, `MSG_RESIZE`, `MSG_DETACH` and others ([04-pty-lane.md](04-pty-lane.md)). |
 | SSH | `--host` on a remote-capable command. | One request as data on ssh stdin, run by the remote tendr; for `attach`, attach protocol frames follow it both ways. |
 
 ## SSH transport

@@ -385,11 +385,15 @@ fn wait(handle: &OwnedHandle, timeout: Duration) {
     unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(raw_handle(handle), ms) };
 }
 
-/// Send CTRL_BREAK to the process group of `id`, which leads it: tendr
-/// starts every child as a group leader. Only a process attached to the
-/// child's console can, and `tendr kill` has its own, so a helper
-/// (`tendr _ctrl-break`) attaches to it and sends the event. Best effort:
-/// what does not stop is terminated after the grace period.
+/// Send CTRL_BREAK to the process group of `id`. A pipe-mode child leads
+/// its group (`CREATE_NEW_PROCESS_GROUP`); a PTY child does not (it runs
+/// under a pseudoconsole, which gives it a console of its own), so for one
+/// the event may reach nothing. `kill_orphan` has no way to tell the two
+/// apart, since it is given only the child's identity. Only a process
+/// attached to the child's console can send it, and `tendr kill` has its
+/// own, so a helper (`tendr _ctrl-break`) attaches to it and sends the
+/// event. Best effort: what does not stop is terminated after the grace
+/// period, so for a PTY child the stop is the termination, 5 s later.
 fn ctrl_break(id: &ProcessIdentity) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::DETACHED_PROCESS;

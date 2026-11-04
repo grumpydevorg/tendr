@@ -646,6 +646,13 @@ after the run ended but before writing the recording's end, it shows reason
 `end_unrecorded`; the recording on disk is complete. Recordings are kept
 until you delete them ([Pruning](#lifecycle-batches-and-hooks)).
 
+On a Windows host the child runs under a pseudoconsole (ConPTY), so what
+`attach` shows and the recording holds is conhost's rendering of the
+screen, not the child's own bytes: conhost may repaint or coalesce output,
+as it does in any Windows terminal. Ctrl-C reaches the child as a console
+Ctrl-C. When the child exits, tendr closes the pseudoconsole, which ends
+every other process still attached to that console.
+
 The child gets `TERM=xterm-256color` when `TERM` was missing, empty, `dumb`,
 or removed with `--unset-env TERM` for the `tendr start` that launched it, as
 in an agent's tool shell or `ssh -T`. Otherwise `TERM` passes through, and
@@ -781,8 +788,10 @@ tendr run job -- bash ./job.sh    # explicit foreground execution
 **Stopping.** `kill` sends SIGTERM to the session's process group, then SIGKILL
 after 5 s. A PTY session first gets SIGHUP and up to 1 s to act on it, as when
 a terminal window closes, so an interactive shell also hangs up its background
-jobs. `--timeout` stops the same way, so a timed-out child exits up to about
-6 s after the deadline. `kill --force` sends SIGKILL at once.
+jobs. On Windows a PTY session's console is closed instead, which its
+processes get as `CTRL_CLOSE_EVENT`, and the job ends after 5 s. `--timeout`
+stops the same way, so a timed-out child exits up to about 6 s after the
+deadline. `kill --force` sends SIGKILL at once.
 
 A stop then ends every other process the run started, wherever it went: a
 shell's background jobs, `nohup` and `disown` jobs, `setsid` processes, and
@@ -811,7 +820,9 @@ sidecar is gone or does not answer, `kill` finds the run by its Job Object,
 or, from another Windows session, by the child's process tree: the job's
 name is per Terminal Services session, and every SSH login runs in session
 0, apart from a desktop's sign-in. It sends CTRL_BREAK, waits up to 5 s,
-then ends what is left. A PID that now names another process is never
+then ends what is left. CTRL_BREAK reaches a child that leads its process
+group, which a `--pty` child does not, so for a PTY session this stop is
+the end after the 5 s. A PID that now names another process is never
 stopped.
 
 A PTY run ends with its child, even if a process the child started still holds
@@ -949,6 +960,8 @@ Some features need more:
   rather than start the session without it. `--all-updates` and
   `status`'s `pipe_reader` need 0.8.0 too; an older remote shows every update
   and no `pipe_reader`.
+- A PTY session (`start --pty`) and `attach` on a Windows host need a
+  `tendr` newer than 0.8.0 there. 0.8.0 and older fail `start --pty`.
 
 An older client still works against a newer remote.
 
