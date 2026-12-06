@@ -682,10 +682,10 @@ pub fn wait_pid_dead(pid: i32) {
         .unwrap_or_else(|e| panic!("waiting for pid {pid} to die: {e}"))
 }
 
-/// Whether `pid` is a live process: it exists and is not a zombie. Read from
-/// the kernel rather than `ps`: a `ps` without macOS's setuid bit (a Nix
-/// build's) prints no state letter, so its output cannot tell a live process
-/// from a gone one.
+/// Whether `pid` is a live process: it exists and is not a zombie (on macOS,
+/// not exiting either). Read from the kernel rather than `ps`: a `ps`
+/// without macOS's setuid bit (a Nix build's) prints no state letter, so its
+/// output cannot tell a live process from a gone one.
 #[cfg(unix)]
 #[allow(dead_code)]
 pub fn process_running(pid: i32) -> bool {
@@ -711,7 +711,8 @@ pub fn process_running(pid: i32) -> bool {
         let wrote = unsafe {
             libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
         };
-        // proc_pidinfo fails on a zombie, which kill(pid, 0) still finds.
+        // proc_pidinfo fails on a process that is exiting (ESRCH, before it
+        // is a zombie as well), which kill(pid, 0) still finds.
         wrote == size && info.pbi_status != libc::SZOMB
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
