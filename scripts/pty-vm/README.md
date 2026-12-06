@@ -19,6 +19,9 @@ exit codes 80–85.
 
 ## Set up the VM
 
+`tendr-pty.exe.xyz` has been retired. The dated results below retain its original
+test environment; provision a replacement VM for new runs.
+
 The VM needs Debian or Ubuntu with systemd, `python3` and passwordless `sudo`.
 
 1. On the Mac: `VM_HOST=<vm> ./sync-vm.sh` copies these scripts to `~/slice1`
