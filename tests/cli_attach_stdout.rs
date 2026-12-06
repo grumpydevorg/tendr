@@ -717,4 +717,38 @@ fn a_viewer_is_not_told_the_run_ended_when_its_terminal_record_cannot_be_written
     stdout.read_to_end(&mut out).unwrap();
     let (code, stderr) = finish(child);
     assert_eq!(code, Some(84), "cut off, not ended; stderr: {stderr}");
+    assert!(
+        String::from_utf8_lossy(&out).contains("LAST-WORDS"),
+        "the run's last output still arrived: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+/// The terminal write that fails once and lands on its retry ends the viewers
+/// as usual: the end notice, exit 0, and a terminal record the sidecar wrote.
+#[test]
+fn a_terminal_write_that_lands_on_its_retry_ends_the_viewers_normally() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let go = root.path().join("go");
+    start(
+        &root,
+        "viewer-retried",
+        &ticking_then(&go, "printf LAST-WORDS"),
+        &[("TENDR_TEST_FAIL_ONCE", "terminal_meta")],
+    );
+    let mut child = attach(&root, "viewer-retried", Stdio::null(), &[]);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut out = read_until(&mut stdout, "tick");
+    touch(&go);
+    stdout.read_to_end(&mut out).unwrap();
+    let (code, stderr) = finish(child);
+    assert_eq!(code, Some(0), "ended normally; stderr: {stderr}");
+    assert!(String::from_utf8_lossy(&out).contains("LAST-WORDS"));
+    let meta = harness::wait_terminal(&root, "viewer-retried");
+    assert_eq!(meta["status"], "Exited", "{meta}");
+    assert_eq!(
+        meta["transition_provenance"]["evidence"][0], "sidecar_write",
+        "{meta}"
+    );
 }

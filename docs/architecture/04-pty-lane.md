@@ -862,7 +862,7 @@ out of `meta.json`).
   in `meta.json` (`pty.recording.state: Stopped`, with the last recorded
   sequence), before the run's terminal record, never after it (a stop in
   the close, which follows the terminal record, is the exception below).
-- The close comes after the run's terminal record, not before it. The sidecar stops recording the run's effects and removes the attach socket, writes the terminal event and terminal meta, then ends the viewers (their output flush and end notice, so a viewer's end implies the terminal record is on disk; admission of new connections is closed before the effects are recorded; if the terminal write fails twice the viewers are cut off with no end notice, as a lost sidecar's are), and only then closes the recording,
+- The close comes after the run's terminal record, not before it. The sidecar stops recording the run's effects and removes the attach socket, writes the terminal event and terminal meta, then ends the viewers (their output flush and end notice, so a viewer's end implies the terminal record is on disk; admission of new connections is closed before the effects are recorded; if the terminal write fails twice the viewers get the output but no end notice and are cut off, as a lost sidecar's are: a watcher exits 84, a controller's attach still exits 0), and only then closes the recording,
   holding the session lock: the run is final at the terminal record, the
   recording at `Complete` or `Stopped`, which a second meta write sets
   before the lock is released. Until then `meta.json` shows the run ended

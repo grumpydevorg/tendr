@@ -38,7 +38,7 @@ use super::{
     collect_warnings, deliver_ready, finished_recording, lock, recording_stop_warning,
     run_on_exit_hooks, setup_kill_watcher, setup_orphan_reaper, setup_pty_stdin_forwarding,
     setup_stdin_forwarding, setup_timeout, stopped_state, test_abort_point, test_fault,
-    test_pty_read_delay, test_terminal_gate, test_unlock_gate,
+    test_fault_once, test_pty_read_delay, test_terminal_gate, test_unlock_gate,
 };
 use super::{
     AttachPools, ConnectionRegistry, PtyDevice, RetireWaits, RunEffects, SidecarControlHooks,
@@ -521,7 +521,12 @@ impl RunCore {
     /// first write fails: viewers are told the run ended only if it landed.
     /// `fault` is the test fault point of the write, applied to both tries.
     fn write_record(&mut self, fault: &str) -> Result<(), String> {
+        let mut first = true;
         let mut write = || {
+            let injected = std::mem::take(&mut first) && test_fault_once(fault);
+            if injected {
+                return Err(format!("injected one-off fault at {fault}"));
+            }
             test_fault(fault)
                 .map_err(|e| e.to_string())
                 .and_then(|()| self.write_meta().map_err(|e| e.to_string()))

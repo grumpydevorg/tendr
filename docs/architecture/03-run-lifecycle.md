@@ -110,9 +110,7 @@ the lock:
 | the sidecar died mid-close | unchanged | `Recording`, lock free: a reader stops it as `Stopped` with reason `sidecar_lost` | the first reader, under the lock: `status`, `wait`, `run`, `kill`, `export`, or `prune` of a recording it deletes |
 
 So a terminal `meta.json` means the run is over, and says nothing more about
-the recording until it reads `Complete` or `Stopped`. `Recording` with the
-session lock held on a terminal run means the recording is closing: a run
- that has ended, has a recording entry and is held by a sidecar. The second
+the recording until it reads `Complete` or `Stopped`. `Recording` with the session lock held on a terminal run means the recording is closing, or the viewers are being ended: after the terminal record the sidecar first sends its viewers the last of the run's output (up to 2 s for one that is slow to read), then closes the recording. `start --replace` and `await_release` see that whole span as a held lock on a terminal run, whose recording entry is there: a run that has ended, has a recording entry and is held by a sidecar. The second
  write also fills in the entry of a recording that stopped during the run,
 whose `last_synced_sequence` the terminal write did not know.
 

@@ -226,6 +226,35 @@ impl OutputRing {
         self.ready.notify_all();
     }
 
+    /// Wait until every one of `cursors` has taken all the ring holds, or is
+    /// closed, or `until`; whether they all had. The ring is not finished: no
+    /// viewer is told the output ended.
+    pub(super) fn wait_drained(
+        &self,
+        cursors: &[std::sync::Arc<Cursor>],
+        until: std::time::Instant,
+    ) -> bool {
+        let mut state = lock(&self.state);
+        loop {
+            let head = state.span().head;
+            if cursors
+                .iter()
+                .all(|c| c.closed.load(Ordering::SeqCst) || c.next.load(Ordering::SeqCst) >= head)
+            {
+                return true;
+            }
+            let Some(left) = until.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            // Taking bytes does not wake this wait, so look again soon.
+            state = self
+                .ready
+                .wait_timeout(state, left.min(std::time::Duration::from_millis(5)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     /// Wait until every one of `cursors` is closed, or `until`; whether
     /// they all were.
     pub(super) fn wait_closed(

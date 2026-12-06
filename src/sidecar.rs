@@ -1022,6 +1022,12 @@ fn test_fault(point: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Test-only: whether `TENDR_TEST_FAIL_ONCE` names `point`, for a write that
+/// fails on its first try and succeeds on its retry. Debug builds only.
+fn test_fault_once(point: &str) -> bool {
+    cfg!(debug_assertions) && std::env::var("TENDR_TEST_FAIL_ONCE").as_deref() == Ok(point)
+}
+
 /// Wait until the file named by env var `var` exists, if it is set. Bounded
 /// by [`gate_bound`], so a failed test cannot strand the sidecar.
 fn wait_for_gate_file(var: &str) {
@@ -2060,22 +2066,17 @@ impl PtyTeardown {
     }
 
     fn end_viewers(&self) {
-        flush_viewers(&self.sink, run_end_flush());
+        flush_viewers(&self.sink, run_end_flush(), true);
         self.registry.close();
     }
 
-    /// The run's record could not be written: shut the connections down with
-    /// no output flush and no end notice, as they are when a sidecar is lost,
-    /// so no viewer, controller included, takes the run for ended.
+    /// The run's record could not be written: every viewer is still sent the
+    /// run's output, but no end of it, and the connections are shut down, as
+    /// when a sidecar is lost. A watcher then knows it was cut off (84); a
+    /// controller's attach still exits 0, as it does after a lost sidecar.
     fn interrupt_viewers(&self) {
+        flush_viewers(&self.sink, run_end_flush(), false);
         self.registry.close();
-    }
-
-    /// Both steps, viewers first, as the unit tests want them.
-    #[cfg(all(test, unix))]
-    fn run(&self) {
-        self.end_viewers();
-        self.record_effects();
     }
 }
 
@@ -2095,8 +2096,9 @@ fn run_end_flush() -> std::time::Duration {
 /// ring, so each viewer's sender ends once it has sent everything, and wait
 /// up to `within` for every viewer installed now (the controller's and the
 /// watchers') to have been sent it all. Shutting a connection before then
-/// would cut its client off short of the run's last bytes.
-fn flush_viewers(sink: &AttachSink, within: std::time::Duration) {
+/// would cut its client off short of the run's last bytes. With `end` false
+/// the ring is not finished: the viewers get the bytes and no end of them.
+fn flush_viewers(sink: &AttachSink, within: std::time::Duration, end: bool) {
     let (ring, cursors) = {
         let tee = lock(sink);
         let cursors: Vec<_> = tee
@@ -2107,8 +2109,13 @@ fn flush_viewers(sink: &AttachSink, within: std::time::Duration) {
             .collect();
         (Arc::clone(&tee.ring), cursors)
     };
-    ring.finish();
-    ring.wait_closed(&cursors, std::time::Instant::now() + within);
+    let until = std::time::Instant::now() + within;
+    if end {
+        ring.finish();
+        ring.wait_closed(&cursors, until);
+    } else {
+        ring.wait_drained(&cursors, until);
+    }
 }
 
 /// A change of who owns the PTY's input, with the controller epoch it
@@ -3934,7 +3941,7 @@ mod tests {
         let end = client.read(&mut buf);
         let _ = release.send(());
         sender.join().unwrap();
-        teardown.run();
+        teardown.record_effects();
 
         assert_eq!(
             early, None,
@@ -4034,7 +4041,7 @@ mod tests {
         assert!(prompt, "human_control waited for meta.json");
 
         // The change is still recorded, in order, once the state root recovers.
-        teardown.run();
+        teardown.record_effects();
         assert_eq!(*lock(&control), PtyControl::HumanControl);
         let on_disk: Meta =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("meta.json")).unwrap())
@@ -4071,7 +4078,7 @@ mod tests {
             crate::model::pty_control::ControllerEpoch::new(1),
         );
         hooks.input_revoked(ControllerKind::Agent, 1, 2);
-        teardown.run();
+        teardown.record_effects();
         // Recorded by the time the teardown returns, without polling.
         assert_eq!(
             control_facts(dir.path()),
@@ -4170,7 +4177,7 @@ mod tests {
         let (ended_tx, ended) = std::sync::mpsc::channel();
         let run_end = std::thread::spawn(move || {
             let (state, _warning) = finished_recording(recording.thread.finish());
-            teardown.run();
+            teardown.record_effects();
             let _ = ended_tx.send(());
             state
         });
@@ -4263,7 +4270,7 @@ mod tests {
                 last_recorded: crate::recording::Sequence::new(4),
                 reason: StopReason::WriteFailed(io::ErrorKind::StorageFull),
             }));
-        teardown.run();
+        teardown.record_effects();
 
         let data: Vec<serde_json::Value> = crate::events::read_session_events(dir.path())
             .unwrap()
