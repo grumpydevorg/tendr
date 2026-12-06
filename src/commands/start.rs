@@ -251,13 +251,32 @@ fn handle_replace(
             // also when meta is already terminal: the sidecar writes it just
             // before releasing, and on Windows a directory it still holds open
             // cannot be removed (#91).
-            let within = replace_wait(&existing_meta);
+            //
+            // The run is final at its terminal state, but a PTY run's sidecar
+            // holds the lock for as long as it closes the recording, which on a
+            // slow disk can take the recorder's close cap. A replacement does
+            // not wait for that: the old session is removed whole, recording
+            // included. Once the sidecar has held the session for the release
+            // grace after the terminal state, still closing, it is killed.
+            let within = replace_wait();
             let deadline = std::time::Instant::now() + within;
             let name = session_name.as_str();
+            let mut closing_since = None;
+            let mut sidecar_stopped = false;
             loop {
                 if let Ok(m) = session::read_meta(&existing) {
-                    if m.status().is_terminal() && !session::is_locked(&existing).unwrap_or(true) {
-                        break; // Terminal + unlocked = safe to remove
+                    if m.status().is_terminal() {
+                        if !session::is_locked(&existing).unwrap_or(true) {
+                            break; // Terminal + unlocked = safe to remove
+                        }
+                        if m.recording_open() && !sidecar_stopped {
+                            let since = *closing_since.get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed() >= session::release_grace() {
+                                // A sidecar already gone or recycled needs no stop.
+                                let _ = Current::kill_orphan(m.sidecar(), true);
+                                sidecar_stopped = true;
+                            }
+                        }
                     }
                 }
                 if std::time::Instant::now() >= deadline {
@@ -280,18 +299,10 @@ fn handle_replace(
 /// and release the session.
 const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// [`REPLACE_WAIT`], plus the recorder's close cap while `meta`'s recording is
-/// open: a PTY run's sidecar closes it before recording the end, which on a
-/// slow disk can take that long. Debug builds accept
-/// `TENDR_TEST_REPLACE_WAIT_MS` so tests can hold the old session past it
-/// however slow the machine.
-fn replace_wait(meta: &tendr::model::meta::Meta) -> std::time::Duration {
-    let closing = if super::kill::recording_open(meta) {
-        tendr::recorder::DEFAULT_CLOSE_CAP
-    } else {
-        std::time::Duration::ZERO
-    };
-    tendr::test_timer::or_env("TENDR_TEST_REPLACE_WAIT_MS", REPLACE_WAIT + closing)
+/// [`REPLACE_WAIT`]. Debug builds accept `TENDR_TEST_REPLACE_WAIT_MS` so
+/// tests can hold the old session past it however slow the machine.
+fn replace_wait() -> std::time::Duration {
+    tendr::test_timer::or_env("TENDR_TEST_REPLACE_WAIT_MS", REPLACE_WAIT)
 }
 
 /// Handle `AlreadyExists` when creating a session.

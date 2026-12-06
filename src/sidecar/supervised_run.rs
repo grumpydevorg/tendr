@@ -11,7 +11,9 @@
 //!   its recorder, input writer and attach listener) are in place before it is
 //!   published. A PTY session's attach socket is bound even earlier, before the
 //!   child is spawned, and the guard owns it from adoption.
-//! - [`SupervisedRun<Running>::finish`] is the only normal exit.
+//! - [`SupervisedRun<Running>::finish`] is the only normal exit. It writes the
+//!   terminal record first; a PTY run's recording is closed after it, still
+//!   under the session lock, and its end written in a second meta write.
 //! - Any other exit (an error, an early return, a panic unwind) kills the child
 //!   through the platform kill path and records
 //!   `Exited { reason: SidecarFailed { step } }`, then runs the hooks.
@@ -101,6 +103,11 @@ struct RunCore {
     /// adoption. Dropped, removing the socket and its breadcrumb, before the
     /// lock is released.
     pty: Option<PtySide>,
+    /// A PTY run's recording, from the start of capture until it is closed
+    /// after the run's terminal record ([`Self::close_recording`]): the run
+    /// is final when the terminal record is written, the recording only when
+    /// its close is.
+    recording: Option<PtyRecordingRun>,
     /// Stops the timeout and kill-request watchers once the run is ending.
     watch_cancel: Arc<AtomicBool>,
     /// Orders stops and orphan reaping before the run's end.
@@ -132,9 +139,6 @@ struct StartedPty {
     _socket: AttachSocketCleanup,
     /// Tee for PTY output to an attached client.
     sink: AttachSink,
-    /// The exact recording of output and applied geometry, until it is
-    /// finished into meta (before the teardown).
-    recording: Option<PtyRecordingRun>,
     /// The input owner, set by the effects thread once the change is logged.
     /// `meta` never tracks it, so every write folds it in.
     control: Arc<Mutex<PtyControl>>,
@@ -181,6 +185,7 @@ impl SupervisedRun<Spawned> {
                 ready,
                 stdin_errors: Arc::new(Mutex::new(Vec::new())),
                 pty: attach.map(PtySide::Bound),
+                recording: None,
                 watch_cancel: Arc::new(AtomicBool::new(false)),
                 stops: StopGate::default(),
                 adopts_orphans,
@@ -433,7 +438,6 @@ impl RunCore {
         let started = StartedPty {
             _socket: cleanup,
             sink: Arc::clone(&sink),
-            recording,
             control,
             teardown: PtyTeardown {
                 registry,
@@ -441,6 +445,7 @@ impl RunCore {
                 sink,
             },
         };
+        self.recording = recording;
         Ok((started, input))
     }
 
@@ -457,16 +462,16 @@ impl RunCore {
         }
         if let Some(PtySide::Started(pty)) = &self.pty {
             self.meta.set_pty_control(lock(&pty.control).clone());
-            if let Some(run) = &pty.recording {
-                let state = run
-                    .thread
-                    .recorder()
-                    .stopped()
-                    .map_or(RecordingState::Recording, |stopped| {
-                        stopped_state(stopped, None)
-                    });
-                self.meta.set_pty_recording(run.meta(state));
-            }
+        }
+        if let Some(run) = &self.recording {
+            let state = run
+                .thread
+                .recorder()
+                .stopped()
+                .map_or(RecordingState::Recording, |stopped| {
+                    stopped_state(stopped, None)
+                });
+            self.meta.set_pty_recording(run.meta(state));
         }
         session::write_meta_atomic(&self.session, &self.meta)
     }
@@ -482,26 +487,41 @@ impl RunCore {
         }
     }
 
-    /// Close a PTY session's recording at what it holds: after capture has
-    /// drained the PTY, or once the child is stopped. Bounded by the
-    /// recorder's close cap ([`crate::recorder::DEFAULT_CLOSE_CAP`]): it waits
-    /// while storage makes progress, so on a slow disk this can take that long.
-    fn finish_recording(&mut self) {
-        let Some(PtySide::Started(pty)) = &mut self.pty else {
+    /// Close the run's PTY recording at what it holds, after the run's
+    /// terminal record: the recording is the one thing a run still has open
+    /// when it has ended. Bounded by the recorder's close cap
+    /// ([`crate::recorder::DEFAULT_CLOSE_CAP`]): it waits while storage makes
+    /// progress, so on a slow disk this can take that long. `persist` writes
+    /// the recording's end to `meta.json`, still holding the session lock,
+    /// as a second write that changes nothing the terminal record said but
+    /// the recording's entry and the warning of a stop. A recording that
+    /// stops during the close is reported there only: the run's terminal
+    /// event is its last, so no `recording.stopped` event follows it.
+    fn close_recording(&mut self, persist: bool) {
+        let Some(run) = self.recording.take() else {
             return;
         };
-        if let Some(run) = pty.recording.take() {
-            let input_recorded = run.input_recorded;
-            let (state, warning) = finished_recording(run.thread.finish());
-            self.meta.set_pty_recording(PtyRecording {
-                dir: run.dir,
-                input_recorded,
-                state,
-                deleted_at: None,
-            });
-            if let Some(warning) = warning {
-                self.meta.add_warning(warning);
-            }
+        let input_recorded = run.input_recorded;
+        let (state, warning) = finished_recording(run.thread.finish());
+        self.meta.set_pty_recording(PtyRecording {
+            dir: run.dir,
+            input_recorded,
+            state,
+            deleted_at: None,
+        });
+        if let Some(warning) = warning {
+            self.meta.add_warning(warning);
+        }
+        if !persist {
+            return;
+        }
+        let written = test_fault("recording_meta")
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.write_meta().map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            // `meta.json` keeps `Recording`, which a reader finding no
+            // sidecar reads as `sidecar_lost`.
+            eprintln!("tendr sidecar: the recording's end was not written to meta: {e}");
         }
     }
 
@@ -565,7 +585,7 @@ impl RunCore {
         let (attach_sink, recorder) = match &self.pty {
             Some(PtySide::Started(pty)) => (
                 Some(Arc::clone(&pty.sink)),
-                pty.recording.as_ref().map(|r| r.thread.recorder()),
+                self.recording.as_ref().map(|r| r.thread.recorder()),
             ),
             _ => (None, None),
         };
@@ -665,14 +685,13 @@ impl RunCore {
         }
         let dir = self.session_dir().to_path_buf();
 
-        // How the run ended is decided before the recording's close, which
-        // can take as long as the recorder's close cap on a slow disk: a
-        // `kill --force` landing meanwhile must not relabel a run that
+        // How the run ended is decided before anything else can change it:
+        // a `kill --force` landing meanwhile must not relabel a run that
         // already ended on its own. The control files it reads are removed
         // only afterwards.
         let how = self.classify(how);
-        // Capture has drained the PTY: close the recording at what it holds.
-        self.finish_recording();
+        // End the attach side: viewers get the run's end now, with its
+        // terminal record, not after the recording's close.
         self.clean_up_control_files();
         // Breadcrumb no longer needed: meta carries the child identity.
         let _ = std::fs::remove_file(dir.join("child_pid"));
@@ -698,6 +717,13 @@ impl RunCore {
             // lets reconciliation heal meta; keep an independent copy too.
             self.lifecycle.salvage_unrecorded(&self.meta, e);
         }
+
+        // The run is final. Capture has drained the PTY: close the recording
+        // at what it holds, still holding the session lock, so a reader sees
+        // the run ended and the recording closing until the lock is released.
+        // The close's end is written only after a terminal record that was.
+        test_abort_point("before_recording_close");
+        self.close_recording(recorded.is_ok());
 
         // Release the lock: the session is available for --replace.
         test_unlock_gate();
@@ -757,7 +783,6 @@ impl RunCore {
         for warning in self.stops.close() {
             self.meta.add_warning(warning);
         }
-        self.finish_recording();
 
         let dir = self.session_dir().to_path_buf();
         self.meta
@@ -805,6 +830,9 @@ impl RunCore {
                 }
             }
         }
+
+        // The run is final; the recording's close follows it, under the lock.
+        self.close_recording(recorded.is_ok());
 
         test_unlock_gate();
         self.lock.take();

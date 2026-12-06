@@ -52,7 +52,9 @@ pub struct PtyRecording {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state")]
 pub enum RecordingState {
-    /// Records are being appended.
+    /// Records are being appended, or, once the run has ended, the sidecar
+    /// is closing the recording: the run is final at its terminal record,
+    /// the recording only at `Complete` or `Stopped`.
     Recording,
     /// The run ended with everything it produced recorded.
     Complete {
@@ -87,12 +89,15 @@ pub enum RecordingStopReason {
     BacklogFull,
     /// Storage had not caught up when the run ended.
     Stalled,
-    /// The sidecar was lost: reconciliation ended the recording, not the
+    /// The sidecar was lost: a reader found the run's sidecar gone with the
+    /// recording still `Recording`, so it ended the recording, not the
     /// recorder. The last recorded sequence is not known.
     SidecarLost,
-    /// The recorder finished before the run's terminal event; the sidecar
+    /// Written by earlier tendr versions, which closed the recording before
+    /// the run's terminal record: the recorder had finished and the sidecar
     /// died before writing the recording's end. The segments on disk hold the
-    /// complete recording; the last sequence was not recorded.
+    /// complete recording; the last sequence was not recorded. Never written
+    /// now, and kept so that such a `meta.json` still reads.
     EndUnrecorded,
 }
 

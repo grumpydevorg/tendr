@@ -84,10 +84,54 @@ foreground `run`:
   logged before `run.sidecar_lost`.
 - A healed terminal state, copied from the sidecar's own terminal event. The
   sidecar's observation and provenance are kept, not re-derived. The
-  recorder finished before that event, so a PTY recording still marked
-  `Recording` is complete: it is marked `Stopped` with reason
-  `end_unrecorded` and no last sequence, in `meta.json` only. No event is
-  logged, as a `recording.stopped` would follow the run's terminal event.
+  sidecar died before it closed the recording (the close follows the
+  terminal record), so a PTY recording still marked `Recording` is marked
+  `Stopped` with reason `sidecar_lost` and no last sequence, in `meta.json`
+  only. No event is logged, as a `recording.stopped` would follow the run's
+  terminal event.
+- `Stopped` with reason `sidecar_lost` for a recording its sidecar died
+  closing, under [The run and its recording](#the-run-and-its-recording).
+
+## The run and its recording
+
+A PTY run with a recording is two things with two ends. The run is final
+at its terminal record. The recording is final only once the sidecar has
+closed it, which on a slow disk can take up to 30 s (the recorder's close
+cap, [04-pty-lane.md](04-pty-lane.md#recording)). The sidecar writes the
+terminal event and the terminal meta exactly as for any run, then closes the
+recording, still holding the session lock, then writes its end and releases
+the lock:
+
+| Moment | Run in meta | `pty.recording.state` | Written by |
+|---|---|---|---|
+| running | `Running` | `Recording` | sidecar |
+| the child exits | terminal, event first, then meta ([07](07-event-protocol.md#36-write-ahead-ordering)) | still `Recording`: the close is under way | sidecar, holding the lock |
+| the close ends | unchanged | `Complete`, or `Stopped` with its sequences | sidecar, a second meta write that changes only the recording's entry (and the warning of a stop), still holding the lock; then it releases the lock |
+| the sidecar died mid-close | unchanged | `Recording`, lock free: a reader stops it as `Stopped` with reason `sidecar_lost` | the first reader, under the lock: `status`, `kill`, `export`, `prune` |
+
+So a terminal `meta.json` means the run is over, and says nothing more about
+the recording until it reads `Complete` or `Stopped`. `Recording` with the
+session lock held on a terminal run means the recording is closing.
+
+- `kill`, `wait`, `run` and attached viewers go by the run: they return at
+  the terminal record, and do not wait for the close. `wait` and `kill` do
+  not count a lock held for the close as a late release.
+- `export` of such a recording waits for the close, up to the recorder's
+  close cap and a margin, then exports it whole. If the close has not ended
+  by then it fails (exit 1) and says the recording is still closing.
+- `prune` treats the locked session as live, as it does any.
+- `start --replace` does not wait for the close. Once the old sidecar has
+  held the session for the release grace (2 s) after the run's end, still
+  closing, `--replace` stops it (the platform's forced stop by identity)
+  and replaces the session, whose directory, recording included, it
+  removes. The old sidecar's `--on-exit` hooks, which run after it
+  releases the lock, do not run then.
+- A sidecar that died mid-close leaves `Recording` with the lock free. The
+  first reader to see that takes the lock and stops the recording as
+  `sidecar_lost` in `meta.json`, with no event: the run's terminal event is
+  its last. The segments on disk hold what was recorded.
+- A recording that stops during the close (`stalled`) is reported in
+  `meta.json` only, for the same reason.
 
 ## Transition provenance
 

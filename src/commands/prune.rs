@@ -189,11 +189,16 @@ pub fn cmd_prune_recordings(
 /// Delete a finished run's segments and mark its entry in `meta.json`,
 /// holding the session's lock, so no sidecar or `start --replace` acts on the
 /// session meanwhile. A session taken since it was listed, or holding
-/// another run by now, keeps its recording.
+/// another run by now, keeps its recording. Holding the lock proves no
+/// sidecar is closing the recording: one still `Recording` on a run that has
+/// ended lost its sidecar, and is stopped as such before it is marked.
 fn delete_recording(recording: &Recording) -> anyhow::Result<()> {
     let kept = || anyhow::anyhow!("the session changed while pruning; its recording is kept");
     let _lock = session::LockGuard::try_acquire(&recording.session_dir).map_err(|_| kept())?;
     let mut meta = session::read_meta(&recording.session_dir)?;
+    if meta.status().is_terminal() {
+        meta.stop_live_recording(tendr::model::pty::RecordingStopReason::SidecarLost);
+    }
     let mut entry = meta
         .pty()
         .and_then(|pty| pty.recording.clone())

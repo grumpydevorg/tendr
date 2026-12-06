@@ -244,7 +244,16 @@ fn single_exit_code(status: &RunStatus) -> i32 {
 /// Give a terminal session's sidecar [`session::RELEASE_GRACE`] to release the
 /// session lock before reporting the session done. Warns on stderr if it has
 /// not; the caller reports the session either way (#91).
+///
+/// A sidecar still closing the run's recording holds the session until it has
+/// written the recording's end, which can take a slow disk many seconds. The
+/// run is final already, so that is not waited for, nor a release that is
+/// late: `start --replace` cuts such a close short, `prune` and `export`
+/// know the session is not finished yet.
 pub(crate) fn await_release(session_dir: &session::SessionDir, name: &str, command: &str) {
+    if session::read_meta(session_dir).is_ok_and(|meta| meta.recording_open()) {
+        return;
+    }
     let grace = session::release_grace();
     if let Ok(false) = session::wait_unlocked(session_dir, grace) {
         eprintln!(

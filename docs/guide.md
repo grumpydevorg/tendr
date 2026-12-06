@@ -637,16 +637,25 @@ typed or pushed, and `export --format asciicast` writes it out as `i` events;
 use it only where that is acceptable. `--no-record` records nothing, and
 `status` then shows no `pty.recording`. Otherwise `tendr status` shows the
 recording there. If
-recording stops (size limit, disk failure, or storage falling behind, or still
-stalled when the run ends), the
+recording stops (size limit, disk failure, or storage falling behind), the
 session keeps running. `status` then shows `Stopped` with the last recorded
 sequence, Tendr logs a `recording.stopped` event, and the run ends with a
-warning that later output was not recorded. A slow disk that keeps writing is
-not stalled: the run's end waits for the recording while appends and syncs
-keep completing, for 30 s at most, and gives up once none completes for 5 s. If the sidecar itself is lost,
-the recording shows `Stopped` with reason `sidecar_lost`. If the sidecar died
-after the run ended but before writing the recording's end, it shows reason
-`end_unrecorded`; the recording on disk is complete. Recordings are kept
+warning that later output was not recorded.
+
+The run and its recording end separately. When the run ends, its
+`meta.json` is final for the run, and `kill`, `wait` and `start --replace`
+return then. The recording is closed after that, which a slow disk can hold
+for up to 30 s: until then `status` shows the run ended and the recording
+still `Recording`, and it becomes `Complete` or `Stopped` when the close
+ends. A slow disk that keeps writing is not stalled: the close waits while
+appends and syncs keep completing, for 30 s at most, and gives up once none
+completes for 5 s, which shows `Stopped` with reason `stalled` and a warning
+(and no `recording.stopped` event: the run's terminal event is its last).
+`export` of a recording that is still closing waits for it. `start
+--replace` does not: it stops the old session, recording included, and
+replaces it. If the sidecar itself is lost, the recording shows `Stopped`
+with reason `sidecar_lost`, also when it was lost while closing the
+recording after the run ended. Recordings are kept
 until you delete them ([Pruning](#lifecycle-batches-and-hooks)).
 
 On a Windows host the child runs under a pseudoconsole (ConPTY), so what
@@ -685,6 +694,10 @@ without managing playback, terminal geometry or playback timing.
   The exact binary recording remains unchanged.
 - A final segment cut inside its last record, as a running session's can
   be, exports to its last complete record and reports the cut.
+- A recording in a session whose run has ended, but whose sidecar is still
+  closing the recording, is waited for (30 s at most, and a few seconds
+  more) and then exported whole; if the close has still not ended, export
+  exits 1 and says the recording is still closing.
 - Export is local-only and needs no terminal. Copy remote recordings here
   first, for example `scp -r box:.tendr/sessions/default/dev/recording ./dev-rec`,
   then `tendr export ./dev-rec > dev.cast`.

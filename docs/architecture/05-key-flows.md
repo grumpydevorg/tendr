@@ -253,17 +253,25 @@ Notes:
 - The CLI waits up to 11 s for a live sidecar: up to 1 s for a PTY child's
   hangup, 5 s of graceful stop, up to 2 s of a PTY's holder grace (capture
   ends at most 2 s after the child exits while another process holds the
-  terminal), and 3 s to write terminal state. If the sidecar has not
-  recorded the end by then, but the child has ended and a PTY run's recording
-  is still open, the sidecar may be closing the recording, which takes up to
-  the recorder's close cap (30 s) on a disk that keeps trickling: the CLI
-  waits that long more. Otherwise, or after that, it kills the child itself
-  and waits up to 5 s more. `start --replace` likewise waits 10 s for the
-  old sidecar to record its end and release the session, plus the close cap
-  while the old run's PTY recording is open. Once no
+  terminal), and 3 s to write terminal state. If the sidecar does not act in
+  time, the CLI kills the child itself and waits up to 5 s more. Once no
   sidecar holds the session, it records the end as `SidecarLost`, as
   `status` would. A run that is still live after that fails the `kill`
   (exit 1).
+- `kill` returns at the run's terminal record, not at the close of a PTY
+  run's recording, which its sidecar closes after that record and which can
+  take up to 30 s on a slow disk
+  ([03-run-lifecycle.md](03-run-lifecycle.md#the-run-and-its-recording)).
+  The printed meta then has `pty.recording.state: Recording`, and the
+  session stays locked until the close ends; neither is waited for or
+  warned about. `wait` and `run` likewise return at the terminal record.
+- `start --replace` waits up to 10 s for the old sidecar to record its end
+  and release the session, but not for a recording close: once the old
+  sidecar has held the session for 2 s after the run's end, still closing,
+  `--replace` stops it and removes the session. The old sidecar's
+  `--on-exit` hooks, which run after it releases the lock, do not run then.
+- `export` of a recording being closed waits for the close (up to the
+  close cap and a margin), then exports it.
 - A run still in `Starting` (waiting on `--after`) has no child. `kill` sends
   the sidecar a request, and the dependency wait ends as
   `DependencyFailed`. If the sidecar does not act within 8 s, `kill` fails

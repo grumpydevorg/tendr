@@ -67,7 +67,7 @@ dot, no empty segments, at most 128 bytes.
 | `run.ready_missed` | sidecar | The `--ready-within` deadline passed first. `data`: `within_ms`. The run goes on. A run has at most one of `run.ready` and `run.ready_missed`. |
 | `callback.finished` | sidecar | One per `--on-exit` hook. |
 | `pty.control_changed` | sidecar | PTY sessions ([04-pty-lane.md](04-pty-lane.md)). `data`: `control` (`HumanControl` or `AgentControl`), `trigger` and `epoch`, the controller epoch granted, or the one a detach released. `trigger` is `attach` (a human claimed a terminal nobody held), `takeover` (a human retired whoever held it), `resume` (a client whose connection was lost regained the control it held, at the next epoch; it may retire that client's own stale connection, but it is never a takeover) or `detach` (a human let go). |
-| `pty.input_revoked`, `recording.stopped` | sidecar | PTY sessions ([04-pty-lane.md](04-pty-lane.md)). CLI reconciliation also logs `recording.stopped` (reason `sidecar_lost`) for a lost sidecar. |
+| `pty.input_revoked`, `recording.stopped` | sidecar | PTY sessions ([04-pty-lane.md](04-pty-lane.md)). Always before the run's terminal event: a recording that stops in its close, after the terminal record, is reported in `meta.json` only (§3.6). CLI reconciliation also logs `recording.stopped` (reason `sidecar_lost`) for a lost sidecar, before `run.sidecar_lost`. |
 | `exec.started`, `exec.result` | `exec` (`source: tendr.exec`) | `exec.result` holds the `ExecResult` fields. |
 | `segment.opened` | the writer whose append starts a new segment (`source: tendr.events`) | Written into every segment after the first, as its first record on Unix; on Windows usually first, see §3.3. `data`: `segment` (this segment's file name), `previous` (the full segment's file name) and `previous_bytes` (its size). It takes that writer's next `seq` and the `ts` of the event that follows it. |
 | `log.stdout`, `log.stderr` | `events --include-logs` | Derived at read time, never stored (§5.1). |
@@ -245,6 +245,25 @@ the sidecar's own terminal event is there, it heals meta from that event
 with `event_log_terminal` evidence
 ([03-run-lifecycle.md](03-run-lifecycle.md)). Reconciliation's own
 `run.sidecar_lost` is also appended before its meta write.
+
+**The run and its recording end separately.** For a PTY run with a recording,
+the sidecar writes the terminal event and the terminal meta exactly as above,
+and only then closes the recording, which on a slow disk can take up to 30 s
+(the recorder's close cap). So terminal meta means the run is final, not the
+recording: `pty.recording.state` is still `Recording` until the sidecar,
+still holding the session lock, writes a second meta that changes only the
+recording's entry (and the warning of a stop) to `Complete` or `Stopped`,
+and then releases the lock.
+
+- The terminal event stays the run's last event. A recording that stops
+  during the close is in `meta.json` only; no `recording.stopped` follows it.
+- A reader that finds the run ended, the recording still `Recording` and
+  the lock held knows the recording is closing. One that finds the lock free
+  knows the sidecar died mid-close: it stops the recording as `sidecar_lost`
+  under the lock and in `meta.json` only (`status`, `kill`, `export`,
+  `prune`; [03-run-lifecycle.md](03-run-lifecycle.md)).
+- When reconciliation heals a run from the terminal event, the sidecar died
+  before it closed the recording, so the same `sidecar_lost` applies.
 
 ### 3.7 Retention
 

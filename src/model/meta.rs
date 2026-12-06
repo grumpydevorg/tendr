@@ -147,6 +147,19 @@ impl Meta {
         }
     }
 
+    /// Whether the run's recording is still `Recording`. While the run
+    /// runs it is being appended to. Once the run has ended (terminal
+    /// meta) it is being closed by the sidecar, which holds the session lock
+    /// until it has written the recording's end: the run is final, the
+    /// recording is not.
+    #[must_use]
+    pub fn recording_open(&self) -> bool {
+        self.pty
+            .as_ref()
+            .and_then(|pty| pty.recording.as_ref())
+            .is_some_and(|recording| recording.state == RecordingState::Recording)
+    }
+
     /// Mark a recording that is still `Recording` as `Stopped` for `reason`,
     /// with no known last sequence. For a recorder that can no longer report
     /// its own end. Returns whether it changed anything.

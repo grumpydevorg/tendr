@@ -25,6 +25,7 @@ pub struct ExportOptions {
 }
 
 pub fn cmd_export(options: &ExportOptions) -> anyhow::Result<()> {
+    await_close(&options.path)?;
     let loaded = load(&options.path)?;
     let cast = match options.format {
         ExportFormat::Asciicast => asciicast(&loaded.recording)?,
@@ -36,6 +37,75 @@ pub fn cmd_export(options: &ExportOptions) -> anyhow::Result<()> {
         .context("writing the export to stdout")?;
     if let Some(note) = loaded.cut_note() {
         eprintln!("tendr: {note}");
+    }
+    Ok(())
+}
+
+/// How long `export` waits for a recording whose run has ended but whose
+/// sidecar is still closing it: the recorder's close cap, and a margin for the
+/// sidecar to write the recording's end after it.
+const CLOSE_WAIT: std::time::Duration =
+    tendr::recorder::DEFAULT_CLOSE_CAP.saturating_add(std::time::Duration::from_secs(5));
+
+/// [`CLOSE_WAIT`]. Debug builds accept `TENDR_TEST_EXPORT_WAIT_MS` so a test
+/// can show the wait ending without waiting the cap.
+fn close_wait() -> std::time::Duration {
+    tendr::test_timer::or_env("TENDR_TEST_EXPORT_WAIT_MS", CLOSE_WAIT)
+}
+
+/// Wait while `path` is the recording of a run that has ended, whose sidecar
+/// is still closing it (the run's `meta.json` has the recording as
+/// `Recording` and the sidecar holds the session): the segments are not final
+/// until it is done, and the close can take a slow disk many seconds. A
+/// sidecar that died mid-close leaves no one to finish it: the recording is
+/// stopped as `sidecar_lost`, in `meta.json`, and what is on disk is
+/// exported. A recording outside a session's directory, or of a run still
+/// going, is exported as it is.
+///
+/// # Errors
+/// The recording is still being closed when [`close_wait`] passes.
+fn await_close(path: &Path) -> anyhow::Result<()> {
+    let Some(session) = tendr::session::enclosing(path) else {
+        return Ok(());
+    };
+    let Ok(mut meta) = tendr::session::read_meta(&session) else {
+        return Ok(());
+    };
+    let Some(recording) = meta.pty().and_then(|pty| pty.recording.as_ref()) else {
+        return Ok(());
+    };
+    let recording_dir = session.path().join(&recording.dir);
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return Ok(());
+    };
+    if !(path.starts_with(&recording_dir) || recording_dir.starts_with(&path)) {
+        return Ok(());
+    }
+
+    let within = close_wait();
+    let deadline = std::time::Instant::now() + within;
+    let mut said = false;
+    while meta.status().is_terminal() && meta.recording_open() {
+        tendr::reconcile::reconcile_sidecar_gone(&session, &mut meta)?;
+        if !meta.recording_open() {
+            break;
+        }
+        if !said {
+            eprintln!("tendr: waiting for the run's sidecar to finish closing its recording");
+            said = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "the recording is still closing: its run has ended, but its sidecar has not \
+                 finished writing the recording after {} s; try again shortly",
+                within.as_secs_f32().round()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let Ok(fresh) = tendr::session::read_meta(&session) else {
+            break; // the session is gone: export what is on disk
+        };
+        meta = fresh;
     }
     Ok(())
 }

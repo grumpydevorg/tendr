@@ -200,6 +200,25 @@ pub fn open_raw(
     })
 }
 
+/// The session directory a path inside it belongs to: `path` is the session
+/// directory itself, its `recording/` directory, a run's recording directory
+/// or one of its segment files. `None` for any other path, such as a
+/// recording copied out of its session, or a session directory without a
+/// valid name or `meta.json`.
+#[must_use]
+pub fn enclosing(path: &Path) -> Option<SessionDir> {
+    let path = fs::canonicalize(path).ok()?;
+    let session = path
+        .ancestors()
+        .take(4)
+        .find(|dir| dir.join("meta.json").is_file())?;
+    let name = SessionName::new(session.file_name()?.to_str()?).ok()?;
+    Some(SessionDir {
+        path: session.to_path_buf(),
+        name,
+    })
+}
+
 /// List session directory names, optionally filtered by namespace.
 ///
 /// - `Some(ns)`: list sessions in `root/<ns>/`

@@ -44,7 +44,7 @@ pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// plain multiple so that a test's short close timeout scales it down too.
 pub const CLOSE_CAP_TIMEOUTS: u32 = 6;
 /// The longest a close waits by default: [`DEFAULT_CLOSE_TIMEOUT`] times
-/// [`CLOSE_CAP_TIMEOUTS`]. What waits for a run's end allows for it.
+/// [`CLOSE_CAP_TIMEOUTS`]. What waits for a recording's close (`tendr export`) allows for it.
 pub const DEFAULT_CLOSE_CAP: Duration = DEFAULT_CLOSE_TIMEOUT.saturating_mul(CLOSE_CAP_TIMEOUTS);
 /// Longest interval between syncs while records are being appended.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);

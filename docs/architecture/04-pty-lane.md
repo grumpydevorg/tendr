@@ -861,7 +861,20 @@ out of `meta.json`).
 - The recorder only queues the stop on the run's effects channel, at the
   moment it stops. The effects thread writes it as `recording.stopped` and
   in `meta.json` (`pty.recording.state: Stopped`, with the last recorded
-  sequence), before the run's terminal record, never after it.
+  sequence), before the run's terminal record, never after it (a stop in
+  the close, which follows the terminal record, is the exception below).
+- The close comes after the run's terminal record, not before it. The
+  sidecar ends the attach side (viewers get the end of the run), writes the
+  terminal event and terminal meta, and only then closes the recording,
+  holding the session lock: the run is final at the terminal record, the
+  recording at `Complete` or `Stopped`, which a second meta write sets
+  before the lock is released. Until then `meta.json` shows the run ended
+  and `pty.recording.state: Recording`; with the lock held, that means the
+  recording is closing ([03-run-lifecycle.md](03-run-lifecycle.md#the-run-and-its-recording)).
+  `kill`, `wait`, `run` and the viewers do not wait for it; `export` does.
+  A recording that stops in the close (storage stalled) has no event, as
+  its stop would follow the terminal event: `meta.json` has it, with the
+  warning.
 - After a stop the run ends with a warning. The child and viewers keep
   running.
 - A lost sidecar cannot record its stop. When reconciliation infers
@@ -869,14 +882,16 @@ out of `meta.json`).
   reason `sidecar_lost` and no last sequence, and logs `recording.stopped`
   from `tendr.cli` before `run.sidecar_lost`. The segments on disk hold what
   was recorded.
-- When reconciliation instead heals the run from the sidecar's terminal
-  event (the sidecar died before writing `meta.json`), the recorder had
-  already finished: its end, or any stop, comes before the terminal event.
-  Only the recording's final meta write was lost, so reconciliation marks a
-  recording still `Recording` as `Stopped` with reason `end_unrecorded` and
-  no last sequence. It logs no event, since a `recording.stopped` would
-  follow the run's terminal event. The segments on disk hold the complete
-  recording.
+- A sidecar lost after the terminal record, mid-close, leaves the run
+  ended and the recording `Recording`, with no lock held. The first reader
+  (`status`, `kill`, `export`, `prune`) marks the recording `Stopped` with
+  reason `sidecar_lost` and no last sequence, under the lock, in
+  `meta.json` only: the terminal event stays the last event. When
+  reconciliation heals the run from the terminal event (the sidecar died
+  before writing `meta.json`), the recording was not closed either, and gets
+  the same mark. The segments on disk hold what was recorded. The reason
+  `end_unrecorded` of earlier versions, which closed the recording first,
+  still reads.
 
 `tendr export <path> --format asciicast` writes a recording as asciicast v2
 (`src/commands/export.rs`; [guide](../guide.md#export-a-recording)).
@@ -884,6 +899,11 @@ The path is a segment file, a run's recording directory, or a session
 directory. The exporter decodes the whole recording before writing, so a
 damaged one is refused with its file and byte offset without a partial
 export. A final segment cut inside a record ends at its last complete record.
+A recording inside a session whose run has ended but whose sidecar is still
+closing it (above) is waited for, up to the close cap and a margin, so the
+export is of the closed recording; past that the export fails (exit 1) and
+says the recording is still closing. One whose sidecar died in the close is
+stopped as `sidecar_lost` first, and what is on disk is exported.
 Output and input are decoded as UTF-8 incrementally, each stream on its own;
 invalid UTF-8 is refused. Every applied resize is an `r` event, repaints
 included. External players own playback timing, geometry and terminal state;
