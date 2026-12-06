@@ -1,6 +1,7 @@
 use tendr::model::ids::{Namespace, SessionName};
 use tendr::model::meta::Meta;
-use tendr::platform::{Current, Platform};
+use tendr::model::pty::RecordingState;
+use tendr::platform::{Current, Platform, ProcessStatus};
 use tendr::session::{self, SessionDir, SessionRoot};
 
 /// Write a kill_request file and wait for the sidecar to write terminal state.
@@ -18,16 +19,32 @@ fn signal_kill_request(
     std::fs::write(&kill_request_tmp, request.to_string())?;
     std::fs::rename(&kill_request_tmp, &kill_request_path)?;
 
-    for _ in 0..kill_wait_polls(poll_iterations) {
+    Ok(await_terminal(session, kill_wait_polls(poll_iterations)))
+}
+
+/// Poll up to `polls` times, 100 ms apart, for the run's terminal state, and
+/// the release of its session.
+fn await_terminal(session: &SessionDir, polls: u32) -> Option<Meta> {
+    for _ in 0..polls {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Ok(m) = session::read_meta(session) {
             if m.status().is_terminal() {
                 super::wait::await_release(session, m.session().as_str(), "kill");
-                return Ok(Some(m));
+                return Some(m);
             }
         }
     }
-    Ok(None)
+    None
+}
+
+/// Whether a run's recording is still open: a PTY run's sidecar may be
+/// closing it, which can take up to the recorder's close cap on a slow disk
+/// before it records the end. Pipe runs, runs without a recording and runs
+/// whose recording already stopped close nothing.
+pub(crate) fn recording_open(meta: &Meta) -> bool {
+    meta.pty()
+        .and_then(|pty| pty.recording.as_ref())
+        .is_some_and(|recording| recording.state == RecordingState::Recording)
 }
 
 /// How many 100 ms polls [`signal_kill_request`] and [`await_record`] make:
@@ -44,6 +61,11 @@ fn kill_wait_polls(default: u32) -> u32 {
         }
     }
     default
+}
+
+/// The 100 ms polls of the recorder's close cap.
+fn close_cap_polls() -> u32 {
+    u32::try_from(tendr::recorder::DEFAULT_CLOSE_CAP.as_millis().div_ceil(100)).unwrap_or(u32::MAX)
 }
 
 /// Whether a sidecar holds `session` but has not recorded its run yet: a
@@ -170,6 +192,22 @@ pub fn cmd_kill(name: &str, force: bool, namespace: &Namespace) -> anyhow::Resul
             let json = serde_json::to_string_pretty(&m)?;
             outln!("{json}");
             return Ok(());
+        }
+        // A PTY run's sidecar closes its recording once the child is gone,
+        // which on a slow disk can take up to the recorder's close cap more.
+        // Wait that out only when the child has ended: a sidecar that is
+        // wedged with its child still running keeps the short fallback below.
+        if recording_open(&meta)
+            && matches!(
+                Current::process_status(&child),
+                ProcessStatus::Missing | ProcessStatus::IdentityMismatch
+            )
+        {
+            if let Some(m) = await_terminal(&session, close_cap_polls()) {
+                let json = serde_json::to_string_pretty(&m)?;
+                outln!("{json}");
+                return Ok(());
+            }
         }
         // Sidecar didn't act in time -- fall through to direct kill.
     }

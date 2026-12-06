@@ -853,7 +853,9 @@ out of `meta.json`).
   - the run's recording reaches 1 GiB
   - storage fails
   - 16 MiB of output is waiting for storage
-  - storage is still stalled at close
+  - storage is stalled at close: closing keeps waiting while storage keeps
+    completing appends and syncs, and stops the recording only when none
+    completes for 5 s, or when closing has taken 30 s in all
 
   An append that completes after the stop is cut off again.
 - The recorder only queues the stop on the run's effects channel, at the

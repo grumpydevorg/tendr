@@ -484,7 +484,8 @@ impl RunCore {
 
     /// Close a PTY session's recording at what it holds: after capture has
     /// drained the PTY, or once the child is stopped. Bounded by the
-    /// recorder's close timeout.
+    /// recorder's close cap ([`crate::recorder::DEFAULT_CLOSE_CAP`]): it waits
+    /// while storage makes progress, so on a slow disk this can take that long.
     fn finish_recording(&mut self) {
         let Some(PtySide::Started(pty)) = &mut self.pty else {
             return;
@@ -664,9 +665,14 @@ impl RunCore {
         }
         let dir = self.session_dir().to_path_buf();
 
+        // How the run ended is decided before the recording's close, which
+        // can take as long as the recorder's close cap on a slow disk: a
+        // `kill --force` landing meanwhile must not relabel a run that
+        // already ended on its own. The control files it reads are removed
+        // only afterwards.
+        let how = self.classify(how);
         // Capture has drained the PTY: close the recording at what it holds.
         self.finish_recording();
-        let how = self.classify(how);
         self.clean_up_control_files();
         // Breadcrumb no longer needed: meta carries the child identity.
         let _ = std::fs::remove_file(dir.join("child_pid"));

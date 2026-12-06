@@ -637,10 +637,13 @@ typed or pushed, and `export --format asciicast` writes it out as `i` events;
 use it only where that is acceptable. `--no-record` records nothing, and
 `status` then shows no `pty.recording`. Otherwise `tendr status` shows the
 recording there. If
-recording stops (size limit, disk failure, or storage falling behind), the
+recording stops (size limit, disk failure, or storage falling behind, or still
+stalled when the run ends), the
 session keeps running. `status` then shows `Stopped` with the last recorded
 sequence, Tendr logs a `recording.stopped` event, and the run ends with a
-warning that later output was not recorded. If the sidecar itself is lost,
+warning that later output was not recorded. A slow disk that keeps writing is
+not stalled: the run's end waits for the recording while appends and syncs
+keep completing, for 30 s at most, and gives up once none completes for 5 s. If the sidecar itself is lost,
 the recording shows `Stopped` with reason `sidecar_lost`. If the sidecar died
 after the run ended but before writing the recording's end, it shows reason
 `end_unrecorded`; the recording on disk is complete. Recordings are kept
