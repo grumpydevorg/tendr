@@ -110,8 +110,20 @@ fn pty_output_survives_a_reader_stalled_past_the_childs_exit() {
 /// leader's exit ends with it, so capture does not wait for the job's hour.
 /// One that ignores the hangup and keeps the terminal is captured on Linux
 /// while it writes within the grace (stretched here, so that only the job's
-/// own exit ends capture); on macOS the leader's exit ends the session's use
-/// of the terminal, so its later output is not captured.
+/// own exit ends capture); on macOS the leader's exit revokes the terminal
+/// from every holder, the sidecar's hold included, so the job's later output
+/// is not captured.
+///
+/// On macOS the revocation does not follow the leader's exit at once: the
+/// terminal is revoked only after the master is drained, which is up to the
+/// sidecar's reader (see `PtyReader`), while `harness::process_running`
+/// already reports the leader gone, because `proc_pidinfo` fails on a
+/// process that is exiting. A test that opened the job's gate on that
+/// observation let `late` through whenever the reader was slow; the stall
+/// below makes it so every time. So the test does not infer "the leader is
+/// gone, so the terminal is revoked": the job itself watches for its
+/// terminal to stop being one (`[ -t 1 ]`), says so in a marker file, and
+/// only then writes.
 #[test]
 fn pty_capture_reads_a_held_terminal_for_up_to_2_s_after_the_child() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,48 +147,80 @@ fn pty_capture_reads_a_held_terminal_for_up_to_2_s_after_the_child() {
     let log = run("pty-hungup-job", "sleep 3600 & echo started", &[]);
     assert!(log.contains("started"), "{log:?}");
 
-    // The job writes once its leader has exited: a zombie the sidecar has
-    // not reaped yet, or gone. The test watches the leader from the kernel
-    // (a Nix sandbox has no `ps`) and opens the job's gate then. The grace
-    // is stretched so the job's write, however late load makes it, falls
-    // within it.
+    // The job writes once its leader has exited. On Linux that is a zombie
+    // the sidecar has not reaped yet, or gone. The grace is stretched so
+    // the job's write, however late load makes it, falls within it. The
+    // gate ends the job's wait on a failing test (see `OpenGate`), and on
+    // Linux is what the test opens once it sees the leader gone.
     let gate = root.path().join("leader-gone");
+    let revoked = root.path().join("terminal-revoked");
     let _open = harness::OpenGate(gate.clone());
     let session = "pty-kept-job";
+    // On Linux the terminal stays usable, so the job waits for the gate. On
+    // macOS the job waits for the terminal to be revoked, and writes only
+    // after it has said so.
+    let wait = if cfg!(target_os = "macos") {
+        format!(
+            "until ! [ -t 1 ] || [ -e '{gate}' ]; do sleep 0.05; done; \
+             if [ -t 1 ]; then :; else : > '{revoked}'; fi",
+            gate = gate.display(),
+            revoked = revoked.display()
+        )
+    } else {
+        format!(
+            "until [ -e '{gate}' ]; do sleep 0.05; done",
+            gate = gate.display()
+        )
+    };
     tendr(&root)
         .env("TENDR_TEST_HOLDER_GRACE_MS", HANG.as_millis().to_string())
+        // The reader's stall keeps the master undrained after the leader's
+        // exit, which is when macOS has not yet revoked the terminal.
+        .env("TENDR_TEST_PTY_READ_DELAY_MS", "2000")
         .args(["start", session, "--pty", "--", "sh", "-c"])
         .arg(format!(
-            "trap '' HUP; (until [ -e '{gate}' ]; do sleep 0.05; done; echo late) & echo started",
-            gate = gate.display()
+            "trap '' HUP; [ -t 1 ] || exit 3; ({wait}; echo late) & echo started"
         ))
         .assert()
         .success();
-    let meta_path = root
-        .path()
-        .join(format!(".tendr/sessions/default/{session}/meta.json"));
-    // The leader's pid, recorded once it is spawned; it stays in meta.json
-    // after the run ends.
-    let leader: i32 = harness::poll_until(HANG, Duration::from_millis(20), || {
-        let pid = std::fs::read(&meta_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|meta| meta["child"]["pid"].as_i64());
-        match pid {
-            Some(pid) => Observation::Ready(pid as i32),
-            None => Observation::Pending("no child pid in meta.json".to_owned()),
-        }
-    })
-    .unwrap_or_else(|e| panic!("the leader's pid was never recorded: {e}"));
-    harness::poll_until(HANG, Duration::from_millis(20), || {
-        if harness::process_running(leader) {
-            Observation::Pending(format!("leader {leader} still running"))
-        } else {
-            Observation::Ready(())
-        }
-    })
-    .unwrap_or_else(|e| panic!("the session leader never exited: {e}"));
-    std::fs::write(&gate, b"").unwrap();
+    if cfg!(target_os = "macos") {
+        // Revoked is what the job saw from inside the terminal; it can only
+        // follow the leader's exit.
+        harness::poll_until(HANG, Duration::from_millis(20), || {
+            if revoked.exists() {
+                Observation::Ready(())
+            } else {
+                Observation::Pending("the job has not seen its terminal revoked".to_owned())
+            }
+        })
+        .unwrap_or_else(|e| panic!("the leader's exit never revoked the terminal: {e}"));
+    } else {
+        let meta_path = root
+            .path()
+            .join(format!(".tendr/sessions/default/{session}/meta.json"));
+        // The leader's pid, recorded once it is spawned; it stays in meta.json
+        // after the run ends.
+        let leader: i32 = harness::poll_until(HANG, Duration::from_millis(20), || {
+            let pid = std::fs::read(&meta_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|meta| meta["child"]["pid"].as_i64());
+            match pid {
+                Some(pid) => Observation::Ready(pid as i32),
+                None => Observation::Pending("no child pid in meta.json".to_owned()),
+            }
+        })
+        .unwrap_or_else(|e| panic!("the leader's pid was never recorded: {e}"));
+        harness::poll_until(HANG, Duration::from_millis(20), || {
+            if harness::process_running(leader) {
+                Observation::Pending(format!("leader {leader} still running"))
+            } else {
+                Observation::Ready(())
+            }
+        })
+        .unwrap_or_else(|e| panic!("the session leader never exited: {e}"));
+        std::fs::write(&gate, b"").unwrap();
+    }
     let meta = harness::wait_terminal(&root, session);
     assert_eq!(meta["reason"], "ExitedOk", "{meta}");
     let output = tendr(&root)
@@ -187,6 +231,14 @@ fn pty_capture_reads_a_held_terminal_for_up_to_2_s_after_the_child() {
     assert!(log.contains("started"), "{log:?}");
     if cfg!(target_os = "macos") {
         assert!(!log.contains("late"), "{log:?}");
+        // The revoke ended capture, not the stretched grace running out.
+        let cut_short = meta["warnings"].as_array().is_some_and(|warnings| {
+            warnings
+                .iter()
+                .filter_map(|w| w.as_str())
+                .any(|w| w.contains("capture ended"))
+        });
+        assert!(!cut_short, "capture was cut short at the grace: {meta}");
     } else {
         assert!(log.contains("late"), "{log:?}");
     }
