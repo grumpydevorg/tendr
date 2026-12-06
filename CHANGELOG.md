@@ -10,7 +10,8 @@
   not done, even when it was working and only slow, as a network volume can
   be. It now waits while any append or sync keeps
   completing, and declares `stalled` when none completes for 5 s, or when
-  closing has taken 30 s in all.
+  closing has taken 30 s in all. `kill` and `start --replace` wait up to 30 s
+  longer for a PTY run whose recording is still closing.
 
 ## v0.9.0 — Windows PTY sessions and attach
 

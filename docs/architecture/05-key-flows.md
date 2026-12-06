@@ -250,15 +250,17 @@ Notes:
   `kill_acted` when it acts on a graceful request. The sidecar classifies the
   exit as `TimedOut`, `KilledForced` or `Killed` from its timeout state and
   these two files.
-- The CLI waits up to 41 s for a live sidecar: up to 1 s for a PTY child's
+- The CLI waits up to 11 s for a live sidecar: up to 1 s for a PTY child's
   hangup, 5 s of graceful stop, up to 2 s of a PTY's holder grace (capture
   ends at most 2 s after the child exits while another process holds the
-  terminal), up to 30 s for a PTY run's recording to close (the recorder's
-  close cap, reached only by a disk that keeps trickling), and 3 s to write
-  terminal state. If the sidecar does not act in time, the CLI kills the
-  child itself and waits up to 35 s more. `start --replace` waits up to 40 s
-  for the old sidecar to record its end and release the session, for the
-  same reason. Once no
+  terminal), and 3 s to write terminal state. If the sidecar has not
+  recorded the end by then, but the child has ended and a PTY run's recording
+  is still open, the sidecar may be closing the recording, which takes up to
+  the recorder's close cap (30 s) on a disk that keeps trickling: the CLI
+  waits that long more. Otherwise, or after that, it kills the child itself
+  and waits up to 5 s more. `start --replace` likewise waits 10 s for the
+  old sidecar to record its end and release the session, plus the close cap
+  while the old run's PTY recording is open. Once no
   sidecar holds the session, it records the end as `SidecarLost`, as
   `status` would. A run that is still live after that fails the `kill`
   (exit 1).

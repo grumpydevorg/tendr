@@ -251,7 +251,7 @@ fn handle_replace(
             // also when meta is already terminal: the sidecar writes it just
             // before releasing, and on Windows a directory it still holds open
             // cannot be removed (#91).
-            let within = replace_wait();
+            let within = replace_wait(&existing_meta);
             let deadline = std::time::Instant::now() + within;
             let name = session_name.as_str();
             loop {
@@ -277,16 +277,21 @@ fn handle_replace(
 }
 
 /// How long `start --replace` waits for the old sidecar to record its end
-/// and release the session: 10 s, plus the recorder's close cap, which a PTY
-/// run's recording can take to drain to a slow disk before the end is
-/// recorded.
-const REPLACE_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(10 + tendr::recorder::DEFAULT_CLOSE_CAP.as_secs());
+/// and release the session.
+const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// [`REPLACE_WAIT`]. Debug builds accept `TENDR_TEST_REPLACE_WAIT_MS` so
-/// tests can hold the old session past it however slow the machine.
-fn replace_wait() -> std::time::Duration {
-    tendr::test_timer::or_env("TENDR_TEST_REPLACE_WAIT_MS", REPLACE_WAIT)
+/// [`REPLACE_WAIT`], plus the recorder's close cap while `meta`'s recording is
+/// open: a PTY run's sidecar closes it before recording the end, which on a
+/// slow disk can take that long. Debug builds accept
+/// `TENDR_TEST_REPLACE_WAIT_MS` so tests can hold the old session past it
+/// however slow the machine.
+fn replace_wait(meta: &tendr::model::meta::Meta) -> std::time::Duration {
+    let closing = if super::kill::recording_open(meta) {
+        tendr::recorder::DEFAULT_CLOSE_CAP
+    } else {
+        std::time::Duration::ZERO
+    };
+    tendr::test_timer::or_env("TENDR_TEST_REPLACE_WAIT_MS", REPLACE_WAIT + closing)
 }
 
 /// Handle `AlreadyExists` when creating a session.

@@ -187,6 +187,43 @@ fn kill_fails_when_the_run_does_not_end() {
     assert!(stderr.contains("has not ended"), "{stderr}");
 }
 
+/// The recorder's close cap lengthens `kill`'s wait only for a sidecar that
+/// is closing a recording after its child ended. A wedged sidecar whose PTY
+/// child is still running keeps the short fallback: the first wait (shortened
+/// here to 1 s), then 5 s.
+#[cfg(unix)]
+#[test]
+fn kill_of_a_wedged_pty_recording_run_keeps_the_short_fallback() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let out = tendr(&root)
+        .args(["start", "stuck-pty", "--pty", "--", "sleep", "3600"])
+        .output()
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("not JSON");
+    wait_running(&root, "stuck-pty");
+    let sidecar = meta["sidecar"]["pid"].as_i64().expect("pid") as libc::pid_t;
+    // SAFETY: the pid is the test's own sidecar.
+    unsafe { libc::kill(sidecar, libc::SIGSTOP) };
+    let _resume = ResumeOnDrop(sidecar);
+
+    let began = std::time::Instant::now();
+    let out = tendr(&root)
+        .env("TENDR_TEST_KILL_WAIT_MS", "1000")
+        .args(["kill", "stuck-pty"])
+        .output()
+        .unwrap();
+    let took = began.elapsed();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("has not ended"), "{stderr}");
+    // About 6 s with the short fallback; the close cap would add 30 s.
+    assert!(
+        took < std::time::Duration::from_secs(25),
+        "kill waited out the recorder's close cap for a live child: {took:?}"
+    );
+}
+
 /// A run whose sidecar is gone cannot record its own end, so `kill` records
 /// it as `SidecarLost` after stopping the child, as `status` would.
 #[cfg(unix)]

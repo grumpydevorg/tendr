@@ -1301,9 +1301,12 @@ mod tests {
     #[test]
     fn storage_that_stops_after_progress_is_stalled_one_timeout_later() {
         let gate = Gate::default();
+        let step = Duration::from_millis(200);
+        let began = Instant::now();
         let store = MemoryStore {
             gate: Some(Arc::clone(&gate)),
             gate_after: 3,
+            pace: Some((began, step)),
             ..MemoryStore::default()
         };
         let limits = RecorderLimits {
@@ -1316,9 +1319,12 @@ mod tests {
             recorder.output(&[i; 8]);
         }
 
-        let began = Instant::now();
+        // The third write lands 600 ms in, and the fourth blocks: the close
+        // gives up one timeout after the third, 1.6 s in, where the old fixed
+        // deadline (a timeout after the close began) gave up near 1 s.
+        let closing = Instant::now();
         let summary = thread.finish();
-        let took = began.elapsed();
+        let took = closing.elapsed();
         assert_eq!(
             summary.stopped,
             Some(Stopped {
@@ -1327,8 +1333,8 @@ mod tests {
             })
         );
         assert!(
-            took >= limits.close_timeout,
-            "waited a close timeout ({took:?})"
+            began.elapsed() >= 3 * step + limits.close_timeout,
+            "waited a close timeout past the last progress ({took:?})"
         );
         assert!(
             took < limits.close_timeout * CLOSE_CAP_TIMEOUTS,
