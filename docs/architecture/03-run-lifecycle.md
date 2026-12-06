@@ -107,25 +107,33 @@ the lock:
 | running | `Running` | `Recording` | sidecar |
 | the child exits | terminal, event first, then meta ([07](07-event-protocol.md#36-write-ahead-ordering)) | still `Recording`: the close is under way | sidecar, holding the lock |
 | the close ends | unchanged | `Complete`, or `Stopped` with its sequences | sidecar, a second meta write that changes only the recording's entry (and the warning of a stop in the close), still holding the lock; then it releases the lock |
-| the sidecar died mid-close | unchanged | `Recording`, lock free: a reader stops it as `Stopped` with reason `sidecar_lost` | the first reader, under the lock: `status`, `kill`, `export`, `prune` |
+| the sidecar died mid-close | unchanged | `Recording`, lock free: a reader stops it as `Stopped` with reason `sidecar_lost` | the first reader, under the lock: `status`, `wait`, `run`, `kill`, `export`, or `prune` of a recording it deletes |
 
 So a terminal `meta.json` means the run is over, and says nothing more about
 the recording until it reads `Complete` or `Stopped`. `Recording` with the
-session lock held on a terminal run means the recording is closing.
+session lock held on a terminal run means the recording is closing: a run
+ that has ended, has a recording entry and is held by a sidecar. The second
+ write also fills in the entry of a recording that stopped during the run,
+whose `last_synced_sequence` the terminal write did not know.
 
-- `kill`, `wait`, `run` and attached viewers go by the run: they return at
-  the terminal record, and do not wait for the close. `wait` and `kill` do
-  not count a lock held for the close as a late release.
+- `kill`, `wait` and attached viewers go by the run and do not wait for the
+  close. `wait` and `kill` still give the sidecar the release grace (2 s) to
+  release the session, then return; when the lock is held for a close they
+  do not warn of a late release. Foreground `run` is the exception: its
+  sidecar may not outlive the caller (a Windows job without breakaway, a
+  container), so it waits for the close as `export` does.
 - `export` of such a recording waits for the close, up to the recorder's
   close cap and a margin, then exports it whole. If the close has not ended
   by then it fails (exit 1) and says the recording is still closing.
-- `prune` treats the locked session as live, as it does any.
-- `start --replace` does not wait for the close. Once the old sidecar has
-  held the session for the release grace (2 s) after the run's end, still
-  closing, `--replace` stops it (the platform's forced stop by identity)
-  and replaces the session, whose directory, recording included, it
-  removes. The old sidecar's `--on-exit` hooks, which run after it
-  releases the lock, do not run then.
+- `prune` treats the locked session as live, as it does any, and settles a
+  lost recording only when it deletes that recording.
+- `start --replace` does not wait for the close. Once it has seen the old
+  sidecar hold the session for the release grace (2 s) with the run ended
+  and a recording entry, it stops that sidecar (the platform's forced stop
+  by identity, after probing the lock once more) and replaces the session,
+  whose directory, recording included, it removes. The old sidecar's
+  `--on-exit` hooks, which run after it releases the lock, are skipped or
+  cut short then.
 - A sidecar that died mid-close leaves `Recording` with the lock free. The
   first reader to see that takes the lock and stops the recording as
   `sidecar_lost` in `meta.json`, with no event: the run's terminal event is

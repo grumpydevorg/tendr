@@ -258,18 +258,18 @@ Notes:
   sidecar holds the session, it records the end as `SidecarLost`, as
   `status` would. A run that is still live after that fails the `kill`
   (exit 1).
-- `kill` returns at the run's terminal record, not at the close of a PTY
-  run's recording, which its sidecar closes after that record and which can
+- `kill` returns at the run's terminal record plus the release grace (2 s), not at the close of a PTY run's recording, which its sidecar closes after that record and which can
   take up to 30 s on a slow disk
   ([03-run-lifecycle.md](03-run-lifecycle.md#the-run-and-its-recording)).
   The printed meta then has `pty.recording.state: Recording`, and the
   session stays locked until the close ends; neither is waited for or
   warned about. `wait` and `run` likewise return at the terminal record.
 - `start --replace` waits up to 10 s for the old sidecar to record its end
-  and release the session, but not for a recording close: once the old
-  sidecar has held the session for 2 s after the run's end, still closing,
-  `--replace` stops it and removes the session. The old sidecar's
-  `--on-exit` hooks, which run after it releases the lock, do not run then.
+  and release the session, but not for a recording close: once it has seen the old sidecar hold the session for 2 s with the run ended
+  and a recording entry, `--replace` stops it and removes the session. The
+  old sidecar's `--on-exit` hooks, which run after it releases the lock, are
+  skipped or cut short then. Foreground `run` waits for the close, as
+  `export` does.
 - `export` of a recording being closed waits for the close (up to the
   close cap and a margin), then exports it.
 - A run still in `Starting` (waiting on `--after`) has no child. `kill` sends

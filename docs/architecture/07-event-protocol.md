@@ -260,8 +260,8 @@ and then releases the lock.
 - A reader that finds the run ended, the recording still `Recording` and
   the lock held knows the recording is closing. One that finds the lock free
   knows the sidecar died mid-close: it stops the recording as `sidecar_lost`
-  under the lock and in `meta.json` only (`status`, `kill`, `export`,
-  `prune`; [03-run-lifecycle.md](03-run-lifecycle.md)).
+  under the lock and in `meta.json` only (`status`, `wait`, `run`, `kill`, `export`, and `prune` for a recording it
+  deletes; [03-run-lifecycle.md](03-run-lifecycle.md)).
 - When reconciliation heals a run from the terminal event, the sidecar died
   before it closed the recording, so the same `sidecar_lost` applies.
 

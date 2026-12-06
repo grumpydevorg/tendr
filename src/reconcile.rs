@@ -335,6 +335,58 @@ fn namespace_of(session: &SessionDir) -> Option<Namespace> {
     Namespace::new(name).ok()
 }
 
+/// How long a reader that needs a terminal run's PTY recording final waits
+/// for the sidecar closing it: the recorder's close cap, and a margin for the
+/// sidecar to write the recording's end after it.
+pub const CLOSE_WAIT: std::time::Duration =
+    crate::recorder::DEFAULT_CLOSE_CAP.saturating_add(std::time::Duration::from_secs(5));
+
+/// [`CLOSE_WAIT`]. Debug builds accept `TENDR_TEST_CLOSE_WAIT_MS` so a test
+/// can show the wait ending without waiting the cap.
+#[must_use]
+pub fn close_wait() -> std::time::Duration {
+    crate::test_timer::or_env("TENDR_TEST_CLOSE_WAIT_MS", CLOSE_WAIT)
+}
+
+/// Wait while `meta` is a run that has ended with a recording whose sidecar
+/// still holds the session, closing it: the sidecar writes the recording's end
+/// before it releases the lock. A sidecar that died mid-close leaves no one
+/// to finish it: the recording is settled as `sidecar_lost`
+/// ([`reconcile_sidecar_gone`]) and the wait ends. `on_wait` is called once,
+/// before the first sleep. `meta` is refreshed as the wait goes on.
+///
+/// Returns whether the close ended, or the session was gone, before `within`.
+///
+/// # Errors
+/// Those of [`reconcile_sidecar_gone`].
+pub fn await_recording_close(
+    session: &SessionDir,
+    meta: &mut Meta,
+    within: std::time::Duration,
+    on_wait: impl FnOnce(),
+) -> anyhow::Result<bool> {
+    let deadline = std::time::Instant::now() + within;
+    let mut on_wait = Some(on_wait);
+    while meta.status().is_terminal() && meta.has_recording() {
+        reconcile_sidecar_gone(session, meta)?;
+        if !session::is_locked(session)? {
+            return Ok(true);
+        }
+        if let Some(announce) = on_wait.take() {
+            announce();
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        match session::read_meta(session) {
+            Ok(fresh) => *meta = fresh,
+            Err(_) => return Ok(true), // the session is gone
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -42,6 +42,16 @@ fn foreground_wait(session: &session::SessionDir) -> anyhow::Result<()> {
     // check and now (unlikely but possible). Best-effort — heals from the
     // event log or infers SidecarLost (spec §3.6).
     let _ = tendr::reconcile::reconcile_sidecar_gone(session, &mut meta);
+    // The sidecar of a PTY run closes its recording after the terminal record,
+    // and may live only as long as this caller does (a job without breakaway,
+    // a container): wait for the close, as `export` does, so it is not cut
+    // short as `sidecar_lost`.
+    let _ = tendr::reconcile::await_recording_close(
+        session,
+        &mut meta,
+        tendr::reconcile::close_wait(),
+        || {},
+    );
 
     // Propagate exit code.
     match meta.status() {

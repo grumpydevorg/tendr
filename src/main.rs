@@ -271,7 +271,8 @@ enum Commands {
         #[arg(long = "all-updates")]
         all_updates: bool,
     },
-    /// Block until session(s) exit and their sidecar releases them
+    /// Block until session(s) exit and their sidecar releases them (a PTY
+    /// recording's close is not waited for)
     Wait {
         /// Session name(s)
         #[arg(required = true)]

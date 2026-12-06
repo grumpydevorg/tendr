@@ -511,13 +511,17 @@ impl RunCore {
     /// terminal record: the recording is the one thing a run still has open
     /// when it has ended. Bounded by the recorder's close cap
     /// ([`crate::recorder::DEFAULT_CLOSE_CAP`]): it waits while storage makes
-    /// progress, so on a slow disk this can take that long. `persist` writes
+    /// progress, so on a slow disk this can take that long. It then writes
     /// the recording's end to `meta.json`, still holding the session lock,
     /// as a second write that changes nothing the terminal record said but
-    /// the recording's entry and the warning of a stop in the close. A recording that
+    /// the recording's entry (an in-run stop's `last_synced_sequence`, which
+    /// the terminal write did not know, is filled in here) and the warning of
+    /// a stop in the close. If the terminal write failed, this write also
+    /// carries the terminal record, so reconciliation need not heal it. A
+    /// recording that
     /// stops during the close is reported there only: the run's terminal
     /// event is its last, so no `recording.stopped` event follows it.
-    fn close_recording(&mut self, persist: bool) {
+    fn close_recording(&mut self) {
         let Some(run) = self.recording.take() else {
             return;
         };
@@ -531,9 +535,6 @@ impl RunCore {
         });
         if let Some(warning) = warning.filter(|_| !self.stop_warned) {
             self.meta.add_warning(warning);
-        }
-        if !persist {
-            return;
         }
         let written = test_fault("recording_meta")
             .map_err(|e| e.to_string())
@@ -742,9 +743,9 @@ impl RunCore {
         // The run is final. Capture has drained the PTY: close the recording
         // at what it holds, still holding the session lock, so a reader sees
         // the run ended and the recording closing until the lock is released.
-        // The close's end is written only after a terminal record that was.
+        // The close's end is written even after a terminal write that failed.
         test_abort_point("before_recording_close");
-        self.close_recording(recorded.is_ok());
+        self.close_recording();
 
         // Release the lock: the session is available for --replace.
         test_unlock_gate();
@@ -854,7 +855,7 @@ impl RunCore {
         }
 
         // The run is final; the recording's close follows it, under the lock.
-        self.close_recording(recorded.is_ok());
+        self.close_recording();
 
         test_unlock_gate();
         self.lock.take();

@@ -872,9 +872,11 @@ out of `meta.json`).
   and `pty.recording.state: Recording`; with the lock held, that means the
   recording is closing ([03-run-lifecycle.md](03-run-lifecycle.md#the-run-and-its-recording)).
   `kill`, `wait`, `run` and the viewers do not wait for it; `export` does.
-  A recording that stops in the close (storage stalled) has no event, as
-  its stop would follow the terminal event: `meta.json` has it, with the
-  warning.
+  A recording that stops in the close (storage stalled), or after the effects
+  flush and before the terminal event, has no event, as its stop would
+  follow or race the terminal event: `meta.json` has it, with the warning.
+  The second write also fills in `last_synced_sequence` for a stop in the
+  run, which the terminal write did not know.
 - After a stop the run ends with a warning. The child and viewers keep
   running.
 - A lost sidecar cannot record its stop. When reconciliation infers
@@ -883,8 +885,7 @@ out of `meta.json`).
   from `tendr.cli` before `run.sidecar_lost`. The segments on disk hold what
   was recorded.
 - A sidecar lost after the terminal record, mid-close, leaves the run
-  ended and the recording `Recording`, with no lock held. The first reader
-  (`status`, `kill`, `export`, `prune`) marks the recording `Stopped` with
+  ended and the recording `Recording`, with no lock held. The first reader (`status`, `wait`, `run`, `kill`, `export`, or `prune` of a recording it deletes) marks the recording `Stopped` with
   reason `sidecar_lost` and no last sequence, under the lock, in
   `meta.json` only: the terminal event stays the last event. When
   reconciliation heals the run from the terminal event (the sidecar died

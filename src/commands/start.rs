@@ -256,8 +256,9 @@ fn handle_replace(
             // holds the lock for as long as it closes the recording, which on a
             // slow disk can take the recorder's close cap. A replacement does
             // not wait for that: the old session is removed whole, recording
-            // included. Once the sidecar has held the session for the release
-            // grace after the terminal state, still closing, it is killed.
+            // included. Once the replacer has seen the session held for the
+            // release grace after a terminal state with a recording, the
+            // sidecar is closing it, and is killed.
             let within = replace_wait();
             let deadline = std::time::Instant::now() + within;
             let name = session_name.as_str();
@@ -269,9 +270,13 @@ fn handle_replace(
                         if !session::is_locked(&existing).unwrap_or(true) {
                             break; // Terminal + unlocked = safe to remove
                         }
-                        if m.recording_open() && !sidecar_stopped {
+                        if m.has_recording() && !sidecar_stopped {
                             let since = *closing_since.get_or_insert_with(std::time::Instant::now);
-                            if since.elapsed() >= session::release_grace() {
+                            // Probed again just before the stop: a sidecar that
+                            // has released since is running its hooks.
+                            if since.elapsed() >= session::release_grace()
+                                && session::is_locked(&existing).unwrap_or(false)
+                            {
                                 // A sidecar already gone or recycled needs no stop.
                                 let _ = Current::kill_orphan(m.sidecar(), true);
                                 sidecar_stopped = true;

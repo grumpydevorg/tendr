@@ -222,3 +222,37 @@ fn kill_returns_only_after_the_sidecar_releases_the_session() {
     );
     assert!(!locked(&root, "rel-kill"));
 }
+
+/// #91 holds for a PTY run too, whose sidecar also closes its recording
+/// before it releases the session: `wait` returns only once the session is
+/// free, so a `prune` straight after it finds it so.
+#[cfg(unix)]
+#[test]
+fn a_pty_session_is_free_for_prune_straight_after_wait() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let gate = root.path().join("gate");
+    let _open = harness::OpenGate(gate.clone());
+    tendr(&root)
+        .env("TENDR_TEST_UNLOCK_GATE", &gate)
+        .env("TENDR_TEST_GATE_BOUND_MS", FOREVER_MS)
+        .args(["start", "rel-pty", "--pty", "--", "true"])
+        .assert()
+        .success();
+    wait_terminal(&root, "rel-pty");
+    assert!(locked(&root, "rel-pty"), "setup: the gate holds the lock");
+
+    let mut waiter = spawn_tendr(&root, &["wait", "rel-pty"]);
+    assert_still_waiting(&mut waiter, "wait");
+
+    std::fs::write(&gate, b"").unwrap();
+    let out = finish(waiter);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pruned = tendr(&root).args(["prune", "rel-pty"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&pruned.stdout);
+    assert!(!stdout.contains("locked"), "{stdout}");
+}

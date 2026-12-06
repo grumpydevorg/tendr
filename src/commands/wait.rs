@@ -245,17 +245,16 @@ fn single_exit_code(status: &RunStatus) -> i32 {
 /// session lock before reporting the session done. Warns on stderr if it has
 /// not; the caller reports the session either way (#91).
 ///
-/// A sidecar still closing the run's recording holds the session until it has
-/// written the recording's end, which can take a slow disk many seconds. The
-/// run is final already, so that is not waited for, nor a release that is
-/// late: `start --replace` cuts such a close short, `prune` and `export`
-/// know the session is not finished yet.
+/// A sidecar still closing the run's PTY recording holds the session until it
+/// has written the recording's end, which can take a slow disk many seconds:
+/// that is not waited for beyond the grace, and not warned of. `start
+/// --replace` cuts such a close short; `export` waits for it.
 pub(crate) fn await_release(session_dir: &session::SessionDir, name: &str, command: &str) {
-    if session::read_meta(session_dir).is_ok_and(|meta| meta.recording_open()) {
-        return;
-    }
     let grace = session::release_grace();
     if let Ok(false) = session::wait_unlocked(session_dir, grace) {
+        if session::read_meta(session_dir).is_ok_and(|meta| meta.has_recording()) {
+            return;
+        }
         eprintln!(
             "tendr {command}: {name} is terminal but its sidecar still holds the session lock \
              after {}s; prune and start --replace may still find it locked",

@@ -32,18 +32,19 @@ fn read_meta_json(root: &Home, name: &str) -> serde_json::Value {
 }
 
 /// `start --pty` of `sh -c script`, its recording's close held at `gate`
-/// until the file exists: the recorder waits for the sync `HANG` rather than
-/// the product's 5 s, and the gate holds as long.
+/// until the file exists. The recorder waits for the sync, and the gate holds,
+/// longer than any wait a test makes (`3 × HANG`, `4 × HANG`), so only what
+/// the test does ends the close.
 fn start_held(root: &Home, name: &str, gate: &Path, script: &str) {
     tendr(root)
         .env("TENDR_TEST_RECORDING_SYNC_GATE", gate)
         .env(
             "TENDR_TEST_RECORDING_CLOSE_TIMEOUT_MS",
-            HANG.as_millis().to_string(),
+            (3 * HANG).as_millis().to_string(),
         )
         .env(
             "TENDR_TEST_GATE_BOUND_MS",
-            (2 * HANG).as_millis().to_string(),
+            (4 * HANG).as_millis().to_string(),
         )
         .args(["start", name, "--pty", "--", "sh", "-c", script])
         .assert()
@@ -197,21 +198,22 @@ fn export_waits_for_the_close_then_succeeds() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // The recording is held open, so the export cannot be done.
-    std::thread::sleep(Duration::from_millis(500));
+    // The recording is held open, so the export cannot be done: it says it is
+    // waiting, and does not finish.
+    let mut stderr = std::io::BufReader::new(export.stderr.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut stderr, &mut line).unwrap();
+    assert!(line.contains("waiting for the run's sidecar"), "{line:?}");
     assert!(
         export.try_wait().unwrap().is_none(),
         "export finished while the recording was still closing"
     );
 
     std::fs::write(&gate, b"").unwrap();
-    let out = export.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let cast = String::from_utf8_lossy(&out.stdout);
+    let status = export.wait().unwrap();
+    let mut cast = String::new();
+    std::io::Read::read_to_string(export.stdout.as_mut().unwrap(), &mut cast).unwrap();
+    assert!(status.success(), "export failed");
     assert!(cast.contains("exported-text"), "{cast}");
     assert_eq!(recording_state(&read_meta_json(&root, "e1")), "Complete");
 }
@@ -228,13 +230,13 @@ fn export_fails_when_the_recording_stays_open() {
     wait_run_ended(&root, "e2");
 
     let out = tendr(&root)
-        .env("TENDR_TEST_EXPORT_WAIT_MS", "300")
+        .env("TENDR_TEST_CLOSE_WAIT_MS", "300")
         .arg("export")
         .arg(session_dir(&root, "e2"))
         .args(["--format", "asciicast"])
         .output()
         .unwrap();
-    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty(), "no partial export");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("still closing"), "{stderr}");
@@ -442,4 +444,53 @@ fn prune_stops_a_lost_recording_before_it_deletes_it() {
     assert!(recording.get("deleted_at").is_some(), "{recording}");
     let dir = session_dir(&root, "p2").join(recording["dir"].as_str().unwrap());
     assert!(!dir.exists(), "the segments are deleted");
+}
+
+/// `kill` of a session that has already ended settles a recording its sidecar
+/// died closing, as `status` does.
+#[test]
+fn kill_of_an_ended_run_stops_a_recording_its_sidecar_died_closing() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    crash_mid_close(&root, "c3");
+
+    let out = tendr(&root).args(["kill", "c3"]).output().unwrap();
+    assert!(out.status.success());
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(meta["pty"]["recording"]["state"], "Stopped", "{meta}");
+    assert_stopped_as_lost(&root, "c3");
+}
+
+/// So does `wait`.
+#[test]
+fn wait_stops_a_recording_whose_sidecar_died_closing_it() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    crash_mid_close(&root, "c4");
+
+    let out = tendr(&root).args(["wait", "c4"]).output().unwrap();
+    assert!(out.status.success());
+    let metas: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(metas[0]["pty"]["recording"]["state"], "Stopped", "{metas}");
+    assert_stopped_as_lost(&root, "c4");
+}
+
+/// A sidecar whose write of the recording's end fails leaves the run ended
+/// and the recording `Recording` with no lock held: the next reader stops it
+/// as `sidecar_lost`.
+#[test]
+fn a_recording_end_that_cannot_be_written_is_stopped_by_the_next_reader() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    tendr(&root)
+        .env("TENDR_TEST_FAIL", "recording_meta")
+        .args(["start", "f1", "--pty", "--", "sh", "-c", "echo hi"])
+        .assert()
+        .success();
+    drop(wait_terminal_quiescent(&root, "f1"));
+    assert_eq!(recording_state(&read_meta_json(&root, "f1")), "Recording");
+
+    let out = tendr(&root).args(["status", "f1"]).output().unwrap();
+    assert!(out.status.success());
+    assert_stopped_as_lost(&root, "f1");
 }
