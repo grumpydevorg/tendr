@@ -560,3 +560,195 @@ fn a_sidecar_from_before_the_end_of_output_keeps_the_run_end_verdict() {
     );
     assert_eq!(*hellos.lock().unwrap(), [vec![3, 4], vec![2, 4]]);
 }
+
+/// A watcher whose attach has ended can rely on the run's end being on disk:
+/// the session ends its viewers after the terminal record, not before. With
+/// the sidecar held just before that record, the attach must still be
+/// running; once released, `meta.json` is terminal the moment the attach
+/// exits, and `export` waits for the recording's close and returns it whole.
+#[test]
+fn a_viewers_end_implies_the_terminal_record_and_export_gets_the_whole_recording() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let go = root.path().join("go");
+    let terminal_gate = root.path().join("terminal-gate");
+    let _open_terminal = harness::OpenGate(terminal_gate.clone());
+    let sync_gate = root.path().join("sync-gate");
+    let _open_sync = harness::OpenGate(sync_gate.clone());
+    let (flush_key, flush) = run_end_flush_outlasting_load();
+    // The close lasts until the test opens its gate, however long that takes.
+    let long = (3 * HANG).as_millis().to_string();
+    let gate_bound = (4 * HANG).as_millis().to_string();
+    start(
+        &root,
+        "viewer-end",
+        &ticking_then(&go, "printf LAST-WORDS"),
+        &[
+            (flush_key, &flush),
+            ("TENDR_TEST_TERMINAL_GATE", terminal_gate.to_str().unwrap()),
+            (
+                "TENDR_TEST_RECORDING_SYNC_GATE",
+                sync_gate.to_str().unwrap(),
+            ),
+            ("TENDR_TEST_RECORDING_CLOSE_TIMEOUT_MS", &long),
+            ("TENDR_TEST_GATE_BOUND_MS", &gate_bound),
+        ],
+    );
+
+    // A raw version 3 watcher, read directly: nothing depends on a
+    // subprocess being scheduled in the window under test.
+    let mut raw = UnixStream::connect(socket(&root, "viewer-end")).unwrap();
+    write_frame(
+        &mut raw,
+        &Frame::Hello {
+            version: Version::V3,
+            mode: Mode::Watch,
+        },
+    )
+    .unwrap();
+    assert!(matches!(read_frame(&mut raw).unwrap(), Frame::Watching(_)));
+    // Reads wait this long for a frame, the window in which none may be an end.
+    raw.set_read_timeout(Some(Duration::from_millis(400)))
+        .unwrap();
+    let mut child = attach(&root, "viewer-end", Stdio::null(), &[]);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut out = read_until(&mut stdout, "tick");
+    touch(&go);
+    // The child has ended and the sidecar waits before its terminal record:
+    // no viewer may have been told the run ended. The output so far, the
+    // last bytes included, is read; an end or a closed connection is not.
+    let reached = root.path().join("terminal-gate.reached");
+    harness::poll_path_exists(&reached, HANG, Duration::from_millis(20)).unwrap();
+    let mut raw_out = Vec::new();
+    loop {
+        match read_frame(&mut raw) {
+            Ok(Frame::Output { bytes, .. } | Frame::Data(bytes)) => raw_out.extend(bytes),
+            Ok(Frame::OutputEnd(_)) => {
+                panic!("a viewer was told the run ended before its terminal record")
+            }
+            Ok(_) => {}
+            Err(tendr::attach_proto::FrameError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e) => panic!("the viewer's connection ended before the terminal record: {e}"),
+        }
+    }
+    let meta = std::fs::read_to_string(session_dir(&root, "viewer-end").join("meta.json")).unwrap();
+    assert!(meta.contains("\"Running\""), "{meta}");
+
+    touch(&terminal_gate);
+    raw.set_read_timeout(Some(HANG)).unwrap();
+    let end = loop {
+        match read_frame(&mut raw).unwrap() {
+            Frame::Output { bytes, .. } | Frame::Data(bytes) => raw_out.extend(bytes),
+            Frame::OutputEnd(offset) => break offset,
+            _ => {}
+        }
+    };
+    assert!(
+        String::from_utf8_lossy(&raw_out).contains("LAST-WORDS"),
+        "the last bytes come before the end: {:?}",
+        String::from_utf8_lossy(&raw_out)
+    );
+    assert!(end > 0);
+    stdout.read_to_end(&mut out).unwrap();
+    let (code, stderr) = finish(child);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+
+    // Terminal the moment the attach has exited, with the close still held.
+    let meta: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(session_dir(&root, "viewer-end").join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["status"], "Exited", "{meta}");
+    assert_eq!(meta["pty"]["recording"]["state"], "Recording", "{meta}");
+
+    let mut export = Command::new(assert_cmd::cargo::cargo_bin("tendr"))
+        .env("HOME", root.path())
+        .arg("export")
+        .arg(session_dir(&root, "viewer-end"))
+        .args(["--format", "asciicast"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = std::io::BufReader::new(export.stderr.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut stderr, &mut line).unwrap();
+    assert!(line.contains("waiting for the run's sidecar"), "{line:?}");
+    assert!(export.try_wait().unwrap().is_none(), "export did not wait");
+
+    touch(&sync_gate);
+    let status = export.wait().unwrap();
+    let mut cast = String::new();
+    export
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut cast)
+        .unwrap();
+    assert!(status.success());
+    assert!(cast.contains("LAST-WORDS"), "{cast}");
+}
+
+/// A viewer is told the run ended only once its terminal record is on disk. If
+/// that write fails (here and on its retry), the sidecar cuts the viewers off
+/// as a lost sidecar would, with no end notice: a watcher exits 84, not 0.
+#[test]
+fn a_viewer_is_not_told_the_run_ended_when_its_terminal_record_cannot_be_written() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let go = root.path().join("go");
+    start(
+        &root,
+        "viewer-unrecorded",
+        &ticking_then(&go, "printf LAST-WORDS"),
+        &[("TENDR_TEST_FAIL", "terminal_meta")],
+    );
+    let mut child = attach(&root, "viewer-unrecorded", Stdio::null(), &[]);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut out = read_until(&mut stdout, "tick");
+    touch(&go);
+    stdout.read_to_end(&mut out).unwrap();
+    let (code, stderr) = finish(child);
+    assert_eq!(code, Some(84), "cut off, not ended; stderr: {stderr}");
+    assert!(
+        String::from_utf8_lossy(&out).contains("LAST-WORDS"),
+        "the run's last output still arrived: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
+/// The terminal write that fails once and lands on its retry ends the viewers
+/// as usual: the end notice, exit 0, and a terminal record the sidecar wrote.
+#[test]
+fn a_terminal_write_that_lands_on_its_retry_ends_the_viewers_normally() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let go = root.path().join("go");
+    start(
+        &root,
+        "viewer-retried",
+        &ticking_then(&go, "printf LAST-WORDS"),
+        &[("TENDR_TEST_FAIL_ONCE", "terminal_meta")],
+    );
+    let mut child = attach(&root, "viewer-retried", Stdio::null(), &[]);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut out = read_until(&mut stdout, "tick");
+    touch(&go);
+    stdout.read_to_end(&mut out).unwrap();
+    let (code, stderr) = finish(child);
+    assert_eq!(code, Some(0), "ended normally; stderr: {stderr}");
+    assert!(String::from_utf8_lossy(&out).contains("LAST-WORDS"));
+    let meta = harness::wait_terminal(&root, "viewer-retried");
+    assert_eq!(meta["status"], "Exited", "{meta}");
+    assert_eq!(
+        meta["transition_provenance"]["evidence"][0], "sidecar_write",
+        "{meta}"
+    );
+}

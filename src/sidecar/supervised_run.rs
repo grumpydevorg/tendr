@@ -38,7 +38,7 @@ use super::{
     collect_warnings, deliver_ready, finished_recording, lock, recording_stop_warning,
     run_on_exit_hooks, setup_kill_watcher, setup_orphan_reaper, setup_pty_stdin_forwarding,
     setup_stdin_forwarding, setup_timeout, stopped_state, test_abort_point, test_fault,
-    test_pty_read_delay, test_unlock_gate,
+    test_fault_once, test_pty_read_delay, test_terminal_gate, test_unlock_gate,
 };
 use super::{
     AttachPools, ConnectionRegistry, PtyDevice, RetireWaits, RunEffects, SidecarControlHooks,
@@ -110,6 +110,9 @@ struct RunCore {
     recording: Option<PtyRecordingRun>,
     /// The warning of a recording that stopped in the run is in `meta`.
     stop_warned: bool,
+    /// A PTY run's viewers, from the end of its attach side until they are
+    /// ended after the terminal record.
+    viewers: Option<PtyTeardown>,
     /// Stops the timeout and kill-request watchers once the run is ending.
     watch_cancel: Arc<AtomicBool>,
     /// Orders stops and orphan reaping before the run's end.
@@ -148,13 +151,19 @@ struct StartedPty {
     teardown: PtyTeardown,
 }
 
-/// End a started attach side before the terminal record: shut its
-/// connections, record its pending effects, and fold the final owner into
-/// `meta`. Dropping it then removes the socket.
-fn end_attach_side(pty: StartedPty, meta: &mut Meta) {
-    pty.teardown.run();
+/// End a started attach side before the terminal record: record its pending
+/// effects and fold the final owner into `meta`. Dropping it then removes
+/// the socket, so no one new connects. The viewers already connected are
+/// ended after the terminal record ([`RunCore::end_viewers`]), so that their
+/// end means the run's end is on disk; the teardown is handed back for that.
+fn end_attach_side(pty: StartedPty, meta: &mut Meta) -> PtyTeardown {
+    let StartedPty {
+        teardown, control, ..
+    } = pty;
+    teardown.record_effects();
     // The effects thread has stopped: nothing changes the owner any more.
-    meta.set_pty_control(lock(&pty.control).clone());
+    meta.set_pty_control(lock(&control).clone());
+    teardown
 }
 
 impl SupervisedRun<Spawned> {
@@ -189,6 +198,7 @@ impl SupervisedRun<Spawned> {
                 pty: attach.map(PtySide::Bound),
                 recording: None,
                 stop_warned: false,
+                viewers: None,
                 watch_cancel: Arc::new(AtomicBool::new(false)),
                 stops: StopGate::default(),
                 adopts_orphans,
@@ -507,6 +517,23 @@ impl RunCore {
         }
     }
 
+    /// Write the run's terminal record to `meta.json`, once more if the
+    /// first write fails: viewers are told the run ended only if it landed.
+    /// `fault` is the test fault point of the write, applied to both tries.
+    fn write_record(&mut self, fault: &str) -> Result<(), String> {
+        let mut first = true;
+        let mut write = || {
+            let injected = std::mem::take(&mut first) && test_fault_once(fault);
+            if injected {
+                return Err(format!("injected one-off fault at {fault}"));
+            }
+            test_fault(fault)
+                .map_err(|e| e.to_string())
+                .and_then(|()| self.write_meta().map_err(|e| e.to_string()))
+        };
+        write().or_else(|_| write())
+    }
+
     /// Close the run's PTY recording at what it holds, after the run's
     /// terminal record: the recording is the one thing a run still has open
     /// when it has ended. Bounded by the recorder's close cap
@@ -713,8 +740,8 @@ impl RunCore {
         // already ended on its own. The control files it reads are removed
         // only afterwards.
         let how = self.classify(how);
-        // End the attach side: viewers get the run's end now, with its
-        // terminal record, not after the recording's close.
+        // End the attach side but for the viewers still connected, who get the
+        // run's end once its terminal record is written.
         self.clean_up_control_files();
         self.warn_of_recording_stop();
         // Breadcrumb no longer needed: meta carries the child identity.
@@ -730,22 +757,23 @@ impl RunCore {
             self.meta
                 .add_warning(format!("terminal transition refused: {e}"));
         }
+        test_terminal_gate();
         test_abort_point("before_terminal_event");
         self.lifecycle.emit(&mut self.meta, true);
         test_abort_point("before_terminal_meta");
-        let recorded = test_fault("terminal_meta")
-            .map_err(|e| e.to_string())
-            .and_then(|()| self.write_meta().map_err(|e| e.to_string()));
+        let recorded = self.write_record("terminal_meta");
         if let Err(e) = &recorded {
             // The child has already exited: nothing to stop. The durable event
             // lets reconciliation heal meta; keep an independent copy too.
             self.lifecycle.salvage_unrecorded(&self.meta, e);
         }
 
-        // The run is final. Capture has drained the PTY: close the recording
-        // at what it holds, still holding the session lock, so a reader sees
+        // The run is final: its viewers now see its end, and can rely on the
+        // terminal record being on disk. Then, capture having drained the PTY,
+        // close the recording at what it holds, still holding the session lock, so a reader sees
         // the run ended and the recording closing until the lock is released.
         // The close's end is written even after a terminal write that failed.
+        self.end_viewers(recorded.is_ok());
         test_abort_point("before_recording_close");
         let carried = self.close_recording();
 
@@ -778,6 +806,22 @@ impl RunCore {
         }
     }
 
+    /// End the viewers still connected: they are sent the run's last output
+    /// and its end, which is only after the terminal record is written.
+    ///
+    /// Only when the terminal record is on disk (`recorded`): a viewer told the
+    /// run ended must find it ended. Otherwise the connections are cut as a
+    /// lost sidecar's are, with no end notice for any viewer.
+    fn end_viewers(&mut self, recorded: bool) {
+        if let Some(viewers) = self.viewers.take() {
+            if recorded {
+                viewers.end_viewers();
+            } else {
+                viewers.interrupt_viewers();
+            }
+        }
+    }
+
     /// Remove the run's control files and transports, including a PTY
     /// session's attach socket and its breadcrumb.
     fn clean_up_control_files(&mut self) {
@@ -789,7 +833,7 @@ impl RunCore {
         // Taking the side drops it here, started or only bound, which removes
         // the socket.
         if let Some(PtySide::Started(pty)) = self.pty.take() {
-            end_attach_side(pty, &mut self.meta);
+            self.viewers = Some(end_attach_side(pty, &mut self.meta));
         }
     }
 
@@ -832,9 +876,7 @@ impl RunCore {
                 .add_warning(format!("SidecarFailed transition refused: {e}"));
         }
         self.lifecycle.emit(&mut self.meta, true);
-        let recorded = test_fault("failure_record")
-            .map_err(|e| e.to_string())
-            .and_then(|()| self.write_meta().map_err(|e| e.to_string()));
+        let recorded = self.write_record("failure_record");
 
         match &recorded {
             Ok(()) => {
@@ -860,7 +902,9 @@ impl RunCore {
             }
         }
 
-        // The run is final; the recording's close follows it, under the lock.
+        // The run is final: its viewers see its end, then the recording's
+        // close follows it, under the lock.
+        self.end_viewers(recorded.is_ok());
         let _ = self.close_recording();
 
         test_unlock_gate();

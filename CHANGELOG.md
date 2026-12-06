@@ -4,6 +4,16 @@
 
 ### Changed
 
+- **A viewer's end now implies the run's end is recorded.** A PTY session ends
+  its viewers (their last output and end notice) after it writes the run's
+  terminal event and meta, not before, so `tendr attach …; tendr status` or
+  `tendr export` right after a viewer exits no longer finds the run still
+  `Running`. The terminal write is retried once. If it still fails, the
+  viewers get the run's output but no end of it and are cut off, as a lost
+  sidecar's are: a watcher exits 84, while a controller's attach still exits
+  0, as after a lost sidecar. New connections are refused from the moment the
+  run starts to end. The run's recording may still be closing; `export` waits
+  for that.
 - **A PTY run's terminal `meta.json` no longer means its recording is
   final.** The sidecar now closes the recording after it writes the run's
   terminal event and terminal meta, not before, still holding the session

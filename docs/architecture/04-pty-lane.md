@@ -73,8 +73,7 @@ flowchart LR
 
   So a slow disk never delays a takeover's acknowledgement, an input step,
   or capture.
-- When the run ends, a flush on that channel writes every effect already
-  decided, before the terminal record. The effects thread then stops, and
+- When the run ends, a flush on that channel writes every effect already decided, before the terminal record (the viewers' connections are ended after it). The effects thread then stops, and
   anything sent later is dropped. Nothing reaches the session dir after the
   run releases its lock.
 
@@ -134,9 +133,10 @@ flowchart LR
     connection took the last output but not the end itself before the
     session stopped waiting: it has every byte, but cannot know it, and is
     counted cut off.
-  - It comes as the session flushes its viewers, before the run's end is
-    recorded, so a client that exits on it may do so a moment before
-    `meta.json` and the event log say the run ended.
+  - It comes as the session flushes its viewers, after the run's terminal
+    event and terminal `meta.json` are written, so a client that exits on
+    it finds the run ended in `meta.json` and the event log (its recording
+    may still be closing; `export` waits for that).
   - The viewer's output must have reached that offset; an end at any other
     is a protocol failure (80).
   - Only a version 3 hello or resume asks for it, so no client from before
@@ -779,8 +779,7 @@ tendr that bridges them to the session's socket
   connection of each one the ring evicted (it fell 32 MiB behind); a
   controller cut off this way loses control. Capture never waits for a
   viewer, so a viewer never stalls capture, the child, or other viewers.
-- At the run's end, once capture has appended its last output, the sidecar
-  finishes the ring and waits up to 2 s for every viewer's sender, the
+- At the run's end, once capture has appended its last output and the terminal record is written, the sidecar finishes the ring and waits up to 2 s for every viewer's sender, the
   controller's and the watchers', to have sent everything up to the final
   offset (`sidecar::flush_viewers`), and a version 3 viewer's to have sent
   `MSG_OUTPUT_END` after it; only then does it shut the connections down.
@@ -863,9 +862,7 @@ out of `meta.json`).
   in `meta.json` (`pty.recording.state: Stopped`, with the last recorded
   sequence), before the run's terminal record, never after it (a stop in
   the close, which follows the terminal record, is the exception below).
-- The close comes after the run's terminal record, not before it. The
-  sidecar ends the attach side (viewers get the end of the run), writes the
-  terminal event and terminal meta, and only then closes the recording,
+- The close comes after the run's terminal record, not before it. The sidecar stops recording the run's effects and removes the attach socket, writes the terminal event and terminal meta, then ends the viewers (their output flush and end notice, so a viewer's end implies the terminal record is on disk; admission of new connections is closed before the effects are recorded; if the terminal write fails twice the viewers get the output but no end notice and are cut off, as a lost sidecar's are: a watcher exits 84, a controller's attach still exits 0), and only then closes the recording,
   holding the session lock: the run is final at the terminal record, the
   recording at `Complete` or `Stopped`, which a second meta write sets
   before the lock is released. Until then `meta.json` shows the run ended
