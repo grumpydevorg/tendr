@@ -74,12 +74,18 @@ impl Platform for UnixPlatform {
     type ReadyReader = File;
     type ReadyWriter = File;
 
+    fn check_launch(_lifetime: super::SessionLifetime) -> io::Result<()> {
+        Ok(())
+    }
+
     fn spawn_sidecar(
         tendr_bin: &Path,
         session_dir: &Path,
         ready_write_fd: &File,
         environment: &crate::environment::SidecarEnvironment,
+        _lifetime: super::SessionLifetime,
     ) -> io::Result<u32> {
+        // A new session (setsid) outlives its caller either way.
         spawn_sidecar(tendr_bin, session_dir, ready_write_fd, environment)
     }
 

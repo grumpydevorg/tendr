@@ -1,11 +1,13 @@
 use tendr::log::{LogQuery, follow_log};
 use tendr::model::state::{ExitReason, RunStatus};
+use tendr::platform::SessionLifetime;
 use tendr::session;
 
 use crate::remote_op::StartRequest;
 
 pub fn cmd_run(request: StartRequest) -> anyhow::Result<()> {
-    let (meta, session) = super::start::launch_session(request)?;
+    // A foreground run waits for its run, so the session need not outlive this call.
+    let (meta, session) = super::start::launch_session(request, SessionLifetime::Foreground)?;
     if matches!(meta.status(), RunStatus::SpawnFailed { .. }) {
         eprintln!("error: child failed to spawn");
         std::process::exit(2);
