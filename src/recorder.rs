@@ -42,7 +42,7 @@ pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// long a stuck disk is waited on; this cap (30 s by default) only stops a
 /// disk that trickles forever from holding up the end of a run. It is a
 /// plain multiple so that a test's short close timeout scales it down too.
-const CLOSE_CAP_TIMEOUTS: u32 = 6;
+pub const CLOSE_CAP_TIMEOUTS: u32 = 6;
 /// Longest interval between syncs while records are being appended.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
