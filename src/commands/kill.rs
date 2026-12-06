@@ -46,6 +46,12 @@ fn kill_wait_polls(default: u32) -> u32 {
     default
 }
 
+/// The 100 ms polls a recording's close can add to a wait for a run's end:
+/// the recorder's close cap, which only a PTY run with a slow disk reaches.
+fn close_cap_polls() -> u32 {
+    u32::try_from(tendr::recorder::DEFAULT_CLOSE_CAP.as_millis().div_ceil(100)).unwrap_or(u32::MAX)
+}
+
 /// Whether a sidecar holds `session` but has not recorded its run yet: a
 /// sidecar takes the session lock first and writes `meta.json` only once the
 /// child is spawned (or at `Starting`, for a run with `--after`). Such a
@@ -162,11 +168,13 @@ pub fn cmd_kill(name: &str, force: bool, namespace: &Namespace) -> anyhow::Resul
     let sidecar_alive = session::is_locked(&session).unwrap_or(false);
 
     if sidecar_alive {
-        // 11 s total: up to 1 s for a PTY child's hangup, 5 s grace for a
-        // graceful stop, up to 2 s for a PTY's holder grace (capture ends at
-        // most 2 s after the child exits, while another process holds the
-        // terminal), and 3 s buffer for the terminal state write.
-        if let Some(m) = signal_kill_request(&session, &meta, force, 110)? {
+        // 11 s plus the recorder's close cap (30 s): up to 1 s for a PTY
+        // child's hangup, 5 s grace for a graceful stop, up to 2 s for a
+        // PTY's holder grace (capture ends at most 2 s after the child exits,
+        // while another process holds the terminal), 3 s buffer for the
+        // terminal state write, and, for a PTY run, up to the close cap for
+        // its recording to drain to a slow disk before that write.
+        if let Some(m) = signal_kill_request(&session, &meta, force, 110 + close_cap_polls())? {
             let json = serde_json::to_string_pretty(&m)?;
             outln!("{json}");
             return Ok(());
@@ -184,9 +192,10 @@ pub fn cmd_kill(name: &str, force: bool, namespace: &Namespace) -> anyhow::Resul
         return Err(e.into());
     }
 
-    // Wait up to 5 s for the end to be recorded: by the sidecar, or, once no
-    // sidecar holds the session, by reconciliation, as `status` would.
-    for _ in 0..50 {
+    // Wait up to 5 s, plus the recorder's close cap, for the end to be
+    // recorded: by the sidecar, or, once no sidecar holds the session, by
+    // reconciliation, as `status` would.
+    for _ in 0..50 + close_cap_polls() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Ok(mut m) = session::read_meta(&session) {
             tendr::reconcile::reconcile_sidecar_gone(&session, &mut m)?;

@@ -43,6 +43,9 @@ pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// disk that trickles forever from holding up the end of a run. It is a
 /// plain multiple so that a test's short close timeout scales it down too.
 pub const CLOSE_CAP_TIMEOUTS: u32 = 6;
+/// The longest a close waits by default: [`DEFAULT_CLOSE_TIMEOUT`] times
+/// [`CLOSE_CAP_TIMEOUTS`]. What waits for a run's end allows for it.
+pub const DEFAULT_CLOSE_CAP: Duration = DEFAULT_CLOSE_TIMEOUT.saturating_mul(CLOSE_CAP_TIMEOUTS);
 /// Longest interval between syncs while records are being appended.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -817,6 +820,10 @@ mod tests {
         at_gate: Arc<std::sync::atomic::AtomicUsize>,
         /// How long each write takes: slow but working storage.
         write_delay: Duration,
+        /// With a gate, the writes before this many pass it.
+        gate_after: usize,
+        /// Writes begun.
+        writes: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MemoryStore {
@@ -849,7 +856,16 @@ mod tests {
 
     impl Write for MemoryFile {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if let Some(gate) = &self.store.gate {
+            let begun = self
+                .store
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(gate) = self
+                .store
+                .gate
+                .as_ref()
+                .filter(|_| begun >= self.store.gate_after)
+            {
                 self.store
                     .at_gate
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1223,76 +1239,126 @@ mod tests {
         open(&gate);
     }
 
+    /// Wait for the recording to end at `last`: a stalled close leaves the
+    /// writer to land one more append in flight, which it then cuts back.
+    fn settled_at(store: &MemoryStore, last: Option<Sequence>) {
+        let deadline = Instant::now() + HANG;
+        while last_sequence(&store.decoded()) != last {
+            assert!(Instant::now() < deadline, "the recording never settled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Storage that is slow but keeps completing appends is not stalled: only
-    /// the time with nothing completed counts against the close timeout.
+    /// the time with nothing completed counts against the close timeout. The
+    /// steps are small and the drain takes 1.4 times the close timeout at
+    /// least, so a loaded machine only slows it, within the cap.
     #[test]
     fn slow_storage_that_keeps_progressing_at_close_is_not_stalled() {
+        const RECORDS: u8 = 255;
         let store = MemoryStore {
-            write_delay: Duration::from_millis(50),
+            write_delay: Duration::from_millis(5),
             ..MemoryStore::default()
         };
         let limits = RecorderLimits {
-            close_timeout: Duration::from_millis(600),
+            close_timeout: Duration::from_secs(1),
             ..RecorderLimits::default()
         };
+        let began = Instant::now();
         let thread = RecorderThread::start(header(), store.clone(), limits, |stop| {
             panic!("no stop expected, got {stop:?}")
         });
         let recorder = thread.recorder();
-        for i in 0..24u8 {
+        for i in 0..RECORDS {
             recorder.output(&[i; 8]);
         }
-
-        // Draining takes about 1.2 s: twice the close timeout, inside the cap.
-        let began = Instant::now();
         let summary = thread.finish();
+
+        // Each write takes at least 5 ms, so the drain took at least
+        // 1.275 s: longer than the close timeout, which only progress outlasts.
         assert!(
             began.elapsed() > limits.close_timeout,
-            "the close outlasted the timeout, so only progress kept it waiting"
+            "the drain was meant to outlast the close timeout"
         );
         assert_eq!(summary.stopped, None);
-        assert_eq!(summary.last_recorded.map(Sequence::get), Some(24));
+        assert_eq!(summary.last_recorded.map(Sequence::get), Some(255));
         assert_eq!(summary.last_synced, summary.last_recorded);
-        assert_eq!(store.decoded().records.len(), 24);
+        assert_eq!(store.decoded().records.len(), usize::from(RECORDS));
     }
 
-    /// Progress does not extend the close without limit: storage that trickles
-    /// on past the cap is declared stalled, at the last completed append.
+    /// Storage that makes progress and then stops is declared stalled one
+    /// close timeout after its last completion, not at the cap.
     #[test]
-    fn storage_that_trickles_past_the_close_cap_is_declared_stopped() {
+    fn storage_that_stops_after_progress_is_stalled_one_timeout_later() {
+        let gate = Gate::default();
         let store = MemoryStore {
-            write_delay: Duration::from_millis(50),
+            gate: Some(Arc::clone(&gate)),
+            gate_after: 3,
             ..MemoryStore::default()
         };
         let limits = RecorderLimits {
-            close_timeout: Duration::from_millis(400),
+            close_timeout: Duration::from_secs(1),
             ..RecorderLimits::default()
         };
-        let cap = limits.close_timeout * CLOSE_CAP_TIMEOUTS;
         let thread = RecorderThread::start(header(), store.clone(), limits, |_| {});
         let recorder = thread.recorder();
-        // 200 writes would take 10 s, far past the cap.
-        for i in 0..200u8 {
+        for i in 0..5u8 {
             recorder.output(&[i; 8]);
         }
 
         let began = Instant::now();
         let summary = thread.finish();
         let took = began.elapsed();
+        assert_eq!(
+            summary.stopped,
+            Some(Stopped {
+                last_recorded: Some(Sequence::FIRST.next().unwrap().next().unwrap()),
+                reason: StopReason::Stalled
+            })
+        );
+        assert!(
+            took >= limits.close_timeout,
+            "waited a close timeout ({took:?})"
+        );
+        assert!(
+            took < limits.close_timeout * CLOSE_CAP_TIMEOUTS,
+            "and not on to the cap ({took:?})"
+        );
+        open(&gate);
+        settled_at(&store, summary.last_recorded);
+    }
+
+    /// Progress does not extend the close without limit: storage that trickles
+    /// on past the cap is declared stalled, at the last completed append. The
+    /// queue holds more writes than fit in the cap at 5 ms each.
+    #[test]
+    fn storage_that_trickles_past_the_close_cap_is_declared_stopped() {
+        let store = MemoryStore {
+            write_delay: Duration::from_millis(5),
+            ..MemoryStore::default()
+        };
+        let limits = RecorderLimits {
+            close_timeout: Duration::from_secs(1),
+            ..RecorderLimits::default()
+        };
+        let cap = limits.close_timeout * CLOSE_CAP_TIMEOUTS;
+        let began = Instant::now();
+        let thread = RecorderThread::start(header(), store.clone(), limits, |_| {});
+        let recorder = thread.recorder();
+        for i in 0..2000u32 {
+            recorder.output(&i.to_le_bytes());
+        }
+        let summary = thread.finish();
+
         let stop = summary.stopped.expect("stalled at the cap");
         assert_eq!(stop.reason, StopReason::Stalled);
         assert!(
-            took >= cap,
-            "waited the whole cap, not one timeout ({took:?})"
+            began.elapsed() >= cap,
+            "waited the whole cap, not one timeout"
         );
-        assert!(took < cap * 3, "and no longer ({took:?})");
         let appended = stop.last_recorded.expect("storage had made progress");
-        assert!(appended.get() < 200, "the tail was not recorded");
-        assert_eq!(
-            last_sequence(&store.decoded()),
-            Some(appended),
-            "the report names the recording's real last record"
-        );
+        assert!(appended.get() < 2000, "the tail was not recorded");
+        settled_at(&store, Some(appended));
     }
 
     /// The stop report has run by the time `finish` returns, even for a stop

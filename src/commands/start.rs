@@ -277,8 +277,11 @@ fn handle_replace(
 }
 
 /// How long `start --replace` waits for the old sidecar to record its end
-/// and release the session.
-const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// and release the session: 10 s, plus the recorder's close cap, which a PTY
+/// run's recording can take to drain to a slow disk before the end is
+/// recorded.
+const REPLACE_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(10 + tendr::recorder::DEFAULT_CLOSE_CAP.as_secs());
 
 /// [`REPLACE_WAIT`]. Debug builds accept `TENDR_TEST_REPLACE_WAIT_MS` so
 /// tests can hold the old session past it however slow the machine.
