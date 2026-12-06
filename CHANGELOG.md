@@ -8,7 +8,9 @@
   its viewers (their last output and end notice) after it writes the run's
   terminal event and meta, not before, so `tendr attach …; tendr status` or
   `tendr export` right after a viewer exits no longer finds the run still
-  `Running`. Its recording may still be closing; `export` waits for that.
+  `Running`. If the terminal record cannot be written (even on a retry), the
+  viewers are cut off without an end notice, as a lost sidecar's are, and new
+  connections are refused from the moment the run starts to end. Its recording may still be closing; `export` waits for that.
 - **A PTY run's terminal `meta.json` no longer means its recording is
   final.** The sidecar now closes the recording after it writes the run's
   terminal event and terminal meta, not before, still holding the session

@@ -1986,6 +1986,14 @@ impl ConnectionRegistry {
         true
     }
 
+    /// Refuse every connection from now on, leaving the live ones as they
+    /// are: the run is ending, and a client that resolved the endpoint just
+    /// before it went (a pipe's listener outlives the breadcrumb) must not be
+    /// admitted into the window before the viewers are ended.
+    fn close_admission(&self) {
+        lock(&self.0).closed = true;
+    }
+
     fn remove(&self, holder: crate::model::pty_control::HolderId) -> Option<Registered> {
         lock(&self.0).live.remove(&holder)
     }
@@ -2044,12 +2052,22 @@ struct PtyTeardown {
 }
 
 impl PtyTeardown {
+    /// Admission is closed first, so no one joins while the effects are
+    /// recorded and the terminal record is written.
     fn record_effects(&self) {
+        self.registry.close_admission();
         self.effects.flush_and_stop();
     }
 
     fn end_viewers(&self) {
         flush_viewers(&self.sink, run_end_flush());
+        self.registry.close();
+    }
+
+    /// The run's record could not be written: shut the connections down with
+    /// no output flush and no end notice, as they are when a sidecar is lost,
+    /// so no viewer, controller included, takes the run for ended.
+    fn interrupt_viewers(&self) {
         self.registry.close();
     }
 
@@ -3655,6 +3673,57 @@ mod tests {
             "a retired connection installed its viewer"
         );
         assert!(lock(&sink).viewer.is_none());
+    }
+
+    /// The run's end closes admission before the terminal record is written,
+    /// and leaves the connections already made until the viewers are ended:
+    /// a client that resolved the endpoint a moment before it went cannot
+    /// join in between.
+    #[test]
+    fn closed_admission_refuses_new_connections_and_keeps_live_ones() {
+        use crate::model::pty_control::HolderId;
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let registry = ConnectionRegistry::default();
+        let connection = |id| {
+            let (conn, peer) = UnixStream::pair().unwrap();
+            let entry = Registered {
+                retirement: Retirement::Viewer {
+                    conn: Arc::new(Mutex::new(Box::new(conn.try_clone().unwrap()))),
+                },
+                control: conn,
+            };
+            (HolderId::new(id), entry, peer)
+        };
+        let (first, entry, mut first_peer) = connection(1);
+        assert!(registry.insert(first, entry));
+
+        registry.close_admission();
+        let (late, entry, _late_peer) = connection(2);
+        assert!(
+            !registry.insert(late, entry),
+            "admitted after admission closed"
+        );
+
+        first_peer
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let live = first_peer.read(&mut byte).unwrap_err();
+        assert!(
+            matches!(
+                live.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the live connection was shut down: {live:?}"
+        );
+        registry.close();
+        assert_eq!(
+            first_peer.read(&mut byte).unwrap(),
+            0,
+            "ended with the viewers"
+        );
     }
 
     mod resume_placement {

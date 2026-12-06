@@ -517,6 +517,18 @@ impl RunCore {
         }
     }
 
+    /// Write the run's terminal record to `meta.json`, once more if the
+    /// first write fails: viewers are told the run ended only if it landed.
+    /// `fault` is the test fault point of the write, applied to both tries.
+    fn write_record(&mut self, fault: &str) -> Result<(), String> {
+        let mut write = || {
+            test_fault(fault)
+                .map_err(|e| e.to_string())
+                .and_then(|()| self.write_meta().map_err(|e| e.to_string()))
+        };
+        write().or_else(|_| write())
+    }
+
     /// Close the run's PTY recording at what it holds, after the run's
     /// terminal record: the recording is the one thing a run still has open
     /// when it has ended. Bounded by the recorder's close cap
@@ -744,9 +756,7 @@ impl RunCore {
         test_abort_point("before_terminal_event");
         self.lifecycle.emit(&mut self.meta, true);
         test_abort_point("before_terminal_meta");
-        let recorded = test_fault("terminal_meta")
-            .map_err(|e| e.to_string())
-            .and_then(|()| self.write_meta().map_err(|e| e.to_string()));
+        let recorded = self.write_record("terminal_meta");
         if let Err(e) = &recorded {
             // The child has already exited: nothing to stop. The durable event
             // lets reconciliation heal meta; keep an independent copy too.
@@ -758,7 +768,7 @@ impl RunCore {
         // close the recording at what it holds, still holding the session lock, so a reader sees
         // the run ended and the recording closing until the lock is released.
         // The close's end is written even after a terminal write that failed.
-        self.end_viewers();
+        self.end_viewers(recorded.is_ok());
         test_abort_point("before_recording_close");
         let carried = self.close_recording();
 
@@ -793,9 +803,17 @@ impl RunCore {
 
     /// End the viewers still connected: they are sent the run's last output
     /// and its end, which is only after the terminal record is written.
-    fn end_viewers(&mut self) {
+    ///
+    /// Only when the terminal record is on disk (`recorded`): a viewer told the
+    /// run ended must find it ended. Otherwise the connections are cut as a
+    /// lost sidecar's are, with no end notice for any viewer.
+    fn end_viewers(&mut self, recorded: bool) {
         if let Some(viewers) = self.viewers.take() {
-            viewers.end_viewers();
+            if recorded {
+                viewers.end_viewers();
+            } else {
+                viewers.interrupt_viewers();
+            }
         }
     }
 
@@ -853,9 +871,7 @@ impl RunCore {
                 .add_warning(format!("SidecarFailed transition refused: {e}"));
         }
         self.lifecycle.emit(&mut self.meta, true);
-        let recorded = test_fault("failure_record")
-            .map_err(|e| e.to_string())
-            .and_then(|()| self.write_meta().map_err(|e| e.to_string()));
+        let recorded = self.write_record("failure_record");
 
         match &recorded {
             Ok(()) => {
@@ -883,7 +899,7 @@ impl RunCore {
 
         // The run is final: its viewers see its end, then the recording's
         // close follows it, under the lock.
-        self.end_viewers();
+        self.end_viewers(recorded.is_ok());
         let _ = self.close_recording();
 
         test_unlock_gate();

@@ -595,22 +595,67 @@ fn a_viewers_end_implies_the_terminal_record_and_export_gets_the_whole_recording
         ],
     );
 
+    // A raw version 3 watcher, read directly: nothing depends on a
+    // subprocess being scheduled in the window under test.
+    let mut raw = UnixStream::connect(socket(&root, "viewer-end")).unwrap();
+    write_frame(
+        &mut raw,
+        &Frame::Hello {
+            version: Version::V3,
+            mode: Mode::Watch,
+        },
+    )
+    .unwrap();
+    assert!(matches!(read_frame(&mut raw).unwrap(), Frame::Watching(_)));
+    // Reads wait this long for a frame, the window in which none may be an end.
+    raw.set_read_timeout(Some(Duration::from_millis(400)))
+        .unwrap();
     let mut child = attach(&root, "viewer-end", Stdio::null(), &[]);
     let mut stdout = child.stdout.take().unwrap();
     let mut out = read_until(&mut stdout, "tick");
     touch(&go);
-    // The child has ended and the sidecar waits before its terminal record.
+    // The child has ended and the sidecar waits before its terminal record:
+    // no viewer may have been told the run ended. The output so far, the
+    // last bytes included, is read; an end or a closed connection is not.
     let reached = root.path().join("terminal-gate.reached");
     harness::poll_path_exists(&reached, HANG, Duration::from_millis(20)).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "the attach ended before the run's terminal record was written"
-    );
+    let mut raw_out = Vec::new();
+    loop {
+        match read_frame(&mut raw) {
+            Ok(Frame::Output { bytes, .. } | Frame::Data(bytes)) => raw_out.extend(bytes),
+            Ok(Frame::OutputEnd(_)) => {
+                panic!("a viewer was told the run ended before its terminal record")
+            }
+            Ok(_) => {}
+            Err(tendr::attach_proto::FrameError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e) => panic!("the viewer's connection ended before the terminal record: {e}"),
+        }
+    }
     let meta = std::fs::read_to_string(session_dir(&root, "viewer-end").join("meta.json")).unwrap();
     assert!(meta.contains("\"Running\""), "{meta}");
 
     touch(&terminal_gate);
+    raw.set_read_timeout(Some(HANG)).unwrap();
+    let end = loop {
+        match read_frame(&mut raw).unwrap() {
+            Frame::Output { bytes, .. } | Frame::Data(bytes) => raw_out.extend(bytes),
+            Frame::OutputEnd(offset) => break offset,
+            _ => {}
+        }
+    };
+    assert!(
+        String::from_utf8_lossy(&raw_out).contains("LAST-WORDS"),
+        "the last bytes come before the end: {:?}",
+        String::from_utf8_lossy(&raw_out)
+    );
+    assert!(end > 0);
     stdout.read_to_end(&mut out).unwrap();
     let (code, stderr) = finish(child);
     assert_eq!(code, Some(0), "stderr: {stderr}");
@@ -649,4 +694,27 @@ fn a_viewers_end_implies_the_terminal_record_and_export_gets_the_whole_recording
         .unwrap();
     assert!(status.success());
     assert!(cast.contains("LAST-WORDS"), "{cast}");
+}
+
+/// A viewer is told the run ended only once its terminal record is on disk. If
+/// that write fails (here and on its retry), the sidecar cuts the viewers off
+/// as a lost sidecar would, with no end notice: a watcher exits 84, not 0.
+#[test]
+fn a_viewer_is_not_told_the_run_ended_when_its_terminal_record_cannot_be_written() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let go = root.path().join("go");
+    start(
+        &root,
+        "viewer-unrecorded",
+        &ticking_then(&go, "printf LAST-WORDS"),
+        &[("TENDR_TEST_FAIL", "terminal_meta")],
+    );
+    let mut child = attach(&root, "viewer-unrecorded", Stdio::null(), &[]);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut out = read_until(&mut stdout, "tick");
+    touch(&go);
+    stdout.read_to_end(&mut out).unwrap();
+    let (code, stderr) = finish(child);
+    assert_eq!(code, Some(84), "cut off, not ended; stderr: {stderr}");
 }
