@@ -85,8 +85,11 @@ struct ViewerStart {
 /// stamped with its offsets; the replay, which is not the run's output, is
 /// never stamped. A version 3 viewer that has been sent all of it is then
 /// told so ([`crate::attach_proto::Frame::OutputEnd`]), with the final
-/// offset; one cut off before then never is. However it ends, it closes its
-/// cursor, which tells the run's end ([`flush_viewers`]) that it is done.
+/// offset; one cut off before then never is, nor is one whose ring finished
+/// without a notice ([`output_ring::Next::Cut`]: the run's record could not
+/// be written), which is sent all the output and then stops. However it
+/// ends, it closes its cursor, which tells the run's end ([`flush_viewers`])
+/// that it is done.
 fn run_viewer_sender(
     viewer: ViewerStart,
     version: crate::attach_proto::Version,
@@ -112,6 +115,7 @@ fn run_viewer_sender(
                 break;
             }
             output_ring::Next::Ended(_)
+            | output_ring::Next::Cut
             | output_ring::Next::Evicted
             | output_ring::Next::Closed => {
                 break;
@@ -1023,9 +1027,16 @@ fn test_fault(point: &str) -> io::Result<()> {
 }
 
 /// Test-only: whether `TENDR_TEST_FAIL_ONCE` names `point`, for a write that
-/// fails on its first try and succeeds on its retry. Debug builds only.
-fn test_fault_once(point: &str) -> bool {
-    cfg!(debug_assertions) && std::env::var("TENDR_TEST_FAIL_ONCE").as_deref() == Ok(point)
+/// fails on its first try and succeeds on its retry. When it does, it leaves
+/// a `<point>.failed-once` marker in `session_dir`, so a test can tell the
+/// fault fired. Compiled into debug builds only; release sidecars ignore the
+/// variable entirely.
+fn test_fault_once(point: &str, session_dir: &Path) -> bool {
+    if !cfg!(debug_assertions) || std::env::var("TENDR_TEST_FAIL_ONCE").as_deref() != Ok(point) {
+        return false;
+    }
+    let _ = std::fs::write(session_dir.join(format!("{point}.failed-once")), b"");
+    true
 }
 
 /// Wait until the file named by env var `var` exists, if it is set. Bounded
@@ -2095,9 +2106,10 @@ fn run_end_flush() -> std::time::Duration {
 /// At the run's end, once capture has appended its last output: finish the
 /// ring, so each viewer's sender ends once it has sent everything, and wait
 /// up to `within` for every viewer installed now (the controller's and the
-/// watchers') to have been sent it all. Shutting a connection before then
-/// would cut its client off short of the run's last bytes. With `end` false
-/// the ring is not finished: the viewers get the bytes and no end of them.
+/// watchers') to have done so and closed its cursor. Shutting a connection
+/// before then would cut its client off short of the run's last bytes. With
+/// `end` true each sender then tells its viewer the run ended; with it false
+/// each just stops, so the viewer gets the bytes and no end of them.
 fn flush_viewers(sink: &AttachSink, within: std::time::Duration, end: bool) {
     let (ring, cursors) = {
         let tee = lock(sink);
@@ -2110,12 +2122,8 @@ fn flush_viewers(sink: &AttachSink, within: std::time::Duration, end: bool) {
         (Arc::clone(&tee.ring), cursors)
     };
     let until = std::time::Instant::now() + within;
-    if end {
-        ring.finish();
-        ring.wait_closed(&cursors, until);
-    } else {
-        ring.wait_drained(&cursors, until);
-    }
+    ring.finish(end);
+    ring.wait_closed(&cursors, until);
 }
 
 /// A change of who owns the PTY's input, with the controller epoch it

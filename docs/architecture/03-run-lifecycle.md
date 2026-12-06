@@ -110,9 +110,17 @@ the lock:
 | the sidecar died mid-close | unchanged | `Recording`, lock free: a reader stops it as `Stopped` with reason `sidecar_lost` | the first reader, under the lock: `status`, `wait`, `run`, `kill`, `export`, or `prune` of a recording it deletes |
 
 So a terminal `meta.json` means the run is over, and says nothing more about
-the recording until it reads `Complete` or `Stopped`. `Recording` with the session lock held on a terminal run means the recording is closing, or the viewers are being ended: after the terminal record the sidecar first sends its viewers the last of the run's output (up to 2 s for one that is slow to read), then closes the recording. `start --replace` and `await_release` see that whole span as a held lock on a terminal run, whose recording entry is there: a run that has ended, has a recording entry and is held by a sidecar. The second
- write also fills in the entry of a recording that stopped during the run,
-whose `last_synced_sequence` the terminal write did not know.
+the recording until it reads `Complete` or `Stopped`. `Recording` with the
+session lock held on a terminal run means the recording is closing, or the
+viewers are being ended. After the terminal record the sidecar first sends
+its viewers the last of the run's output, and shuts a viewer's connection
+only once its sender has written all of it (up to 2 s for a viewer that is
+slow to read). It then closes the recording. `start --replace` and
+`await_release` see that whole span as a held lock on a terminal run whose
+recording entry is there: a run that has ended, has a recording entry and is
+held by a sidecar. The second write also fills in the entry of a recording
+that stopped during the run, whose `last_synced_sequence` the terminal write
+did not know.
 
 - `kill`, `wait` and attached viewers go by the run (viewers see its end only after the terminal record is written) and do not wait for the close. `wait` and `kill` still give the sidecar the release grace (2 s) to
   release the session, then return; when the lock is held for a close they

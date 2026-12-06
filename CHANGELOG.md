@@ -9,9 +9,10 @@
   terminal event and meta, not before, so `tendr attach …; tendr status` or
   `tendr export` right after a viewer exits no longer finds the run still
   `Running`. The terminal write is retried once. If it still fails, the
-  viewers get the run's output but no end of it and are cut off, as a lost
-  sidecar's are: a watcher exits 84, while a controller's attach still exits
-  0, as after a lost sidecar. New connections are refused from the moment the
+  a viewer that keeps reading still gets all of the run's output, its last
+  bytes included, within the 2 s flush, but no end of it, and is cut off, as
+  a lost sidecar's is: a watcher exits 84, while a controller's attach still
+  exits 0, as after a lost sidecar. New connections are refused from the moment the
   run starts to end. The run's recording may still be closing; `export` waits
   for that.
 - **A PTY run's terminal `meta.json` no longer means its recording is

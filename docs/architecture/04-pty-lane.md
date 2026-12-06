@@ -128,8 +128,9 @@ flowchart LR
   2's, and so is its output.
   - Once a viewer's sender has sent the run's last byte, it sends
     `MSG_OUTPUT_END`, `[final offset u64]`, and nothing more. A viewer cut
-    off before then (evicted a ring behind, retired, or shut at the run's
-    end while still behind) never gets it. That includes one whose
+    off before then (evicted a ring behind, retired, shut at the run's
+    end while still behind, or the run's terminal record could not be
+    written) never gets it. That includes one whose
     connection took the last output but not the end itself before the
     session stopped waiting: it has every byte, but cannot know it, and is
     counted cut off.
@@ -783,6 +784,8 @@ tendr that bridges them to the session's socket
   controller's and the watchers', to have sent everything up to the final
   offset (`sidecar::flush_viewers`), and a version 3 viewer's to have sent
   `MSG_OUTPUT_END` after it; only then does it shut the connections down.
+  If the terminal record could not be written, the ring is finished without
+  the notice and the sender stops after the last byte, with the same 2 s wait.
   Without it a viewer behind at the end lost the run's last bytes. A viewer
   that is not reading is cut off at the 2 s, short of them and with no end
   of output, so a version 3 watcher knows it was cut off (84) rather than
@@ -862,7 +865,7 @@ out of `meta.json`).
   in `meta.json` (`pty.recording.state: Stopped`, with the last recorded
   sequence), before the run's terminal record, never after it (a stop in
   the close, which follows the terminal record, is the exception below).
-- The close comes after the run's terminal record, not before it. The sidecar stops recording the run's effects and removes the attach socket, writes the terminal event and terminal meta, then ends the viewers (their output flush and end notice, so a viewer's end implies the terminal record is on disk; admission of new connections is closed before the effects are recorded; if the terminal write fails twice the viewers get the output but no end notice and are cut off, as a lost sidecar's are: a watcher exits 84, a controller's attach still exits 0), and only then closes the recording,
+- The close comes after the run's terminal record, not before it. The sidecar stops recording the run's effects and removes the attach socket, writes the terminal event and terminal meta, then ends the viewers (their output flush and end notice, so a viewer's end implies the terminal record is on disk; admission of new connections is closed before the effects are recorded; if the terminal write fails twice a viewer that keeps reading still gets all of the run's output, the last byte included, within the 2 s flush, but no end notice, and is cut off, as a lost sidecar's is: a watcher exits 84, a controller's attach still exits 0), and only then closes the recording,
   holding the session lock: the run is final at the terminal record, the
   recording at `Complete` or `Stopped`, which a second meta write sets
   before the lock is released. Until then `meta.json` shows the run ended
