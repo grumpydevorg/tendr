@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **Windows: `--pty` sessions and `attach` on a Windows host.** A PTY
+  session runs its child under a pseudoconsole (ConPTY), and `attach`,
+  `push` and `attach --host` reach it over an owner-only named pipe, with
+  the same frames and exit codes as on Unix. Resizes reach the child,
+  Ctrl-C reaches it as a console Ctrl-C, and a stop closes its console
+  first. The run is recorded as on Unix, and `tendr export` writes it as
+  asciicast. Over `--host` this needs a remote `tendr` newer than 0.8.0.
+
 ### Changed
 
 - **Windows: `start` over SSH fails when the session could not outlive the

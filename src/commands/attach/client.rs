@@ -84,8 +84,7 @@ pub(super) struct Link {
 pub(super) enum Peer<'a> {
     /// The session's attach socket on this machine. `recorded_takeover`
     /// is asked when the session closes the connection without saying
-    /// it was taken over. Unix only: a Windows session has no attach socket.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// it was taken over.
     Local {
         recorded_takeover: &'a dyn Fn() -> bool,
     },
@@ -113,8 +112,7 @@ pub(in crate::commands::attach) enum EndNotice {
     /// It speaks version 3, so it ends a viewer's output with the notice
     /// once it has sent all of it: a watcher whose connection ends without
     /// one was cut off short (84), whatever the run did. A local attach's
-    /// only: Windows has no attach socket.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// only.
     Promised,
     /// It may not: a sidecar from before version 3, or, over `--host`, a
     /// remote whose own verdict decides, since only the remote knows the
@@ -954,8 +952,7 @@ impl Outbox {
     }
 
     /// Queue input, waiting while the backlog is full; `false` once
-    /// closed. The remote bridge's, which runs on Unix only.
-    #[cfg(unix)]
+    /// closed. The remote bridge's.
     pub(super) fn push_data_waiting(&self, bytes: Vec<u8>) -> bool {
         let mut state = self.lock();
         while !state.closed
