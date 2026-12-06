@@ -1022,6 +1022,12 @@ fn test_fault(point: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Test-only: whether `TENDR_TEST_FAIL_ONCE` names `point`, for a write that
+/// fails on its first try and succeeds on its retry. Debug builds only.
+fn test_fault_once(point: &str) -> bool {
+    cfg!(debug_assertions) && std::env::var("TENDR_TEST_FAIL_ONCE").as_deref() == Ok(point)
+}
+
 /// Wait until the file named by env var `var` exists, if it is set. Bounded
 /// by [`gate_bound`], so a failed test cannot strand the sidecar.
 fn wait_for_gate_file(var: &str) {
@@ -1091,6 +1097,21 @@ fn setup_pty_stdin_forwarding(
     let errors = Arc::clone(errors);
     std::thread::spawn(move || forward_pty_stdin(transport, &session_dir, &writer, &errors));
     Ok(())
+}
+
+/// Test-only gate before the run's terminal record, so a test can observe a
+/// run whose child has exited and whose viewers have not yet seen its end.
+/// The sidecar creates `<gate>.reached` and waits for the file named by
+/// `TENDR_TEST_TERMINAL_GATE` (bounded). Debug builds only.
+fn test_terminal_gate() {
+    if cfg!(debug_assertions) {
+        if let Some(gate) = std::env::var_os("TENDR_TEST_TERMINAL_GATE") {
+            let mut reached = gate.clone();
+            reached.push(".reached");
+            let _ = std::fs::write(reached, b"");
+            wait_for_gate_file("TENDR_TEST_TERMINAL_GATE");
+        }
+    }
 }
 
 /// Test-only gate between the terminal meta write and the lock release, so a
@@ -1971,6 +1992,14 @@ impl ConnectionRegistry {
         true
     }
 
+    /// Refuse every connection from now on, leaving the live ones as they
+    /// are: the run is ending, and a client that resolved the endpoint just
+    /// before it went (a pipe's listener outlives the breadcrumb) must not be
+    /// admitted into the window before the viewers are ended.
+    fn close_admission(&self) {
+        lock(&self.0).closed = true;
+    }
+
     fn remove(&self, holder: crate::model::pty_control::HolderId) -> Option<Registered> {
         lock(&self.0).live.remove(&holder)
     }
@@ -2007,14 +2036,21 @@ impl ConnectionRegistry {
     }
 }
 
-/// Ends a PTY session's attach side when its run ends, before the terminal
-/// record is written: every viewer is first sent the run's output up to its
-/// last byte ([`flush_viewers`]), then every connection is shut down (PR #68
-/// review, finding 1), and the run's side effects already decided are
-/// recorded, so they precede the terminal event and meta write. The effects
-/// thread then stops, so nothing reaches the session paths after the
-/// terminal record, when they may belong to a replacement run (finding 3;
+/// Ends a PTY session's attach side when its run ends, in two steps around
+/// the terminal record.
+///
+/// Before it ([`Self::record_effects`]): the run's side effects already
+/// decided are recorded, so they precede the terminal event and meta write.
+/// The effects thread then stops, so nothing reaches the session paths after
+/// the terminal record, when they may belong to a replacement run (finding 3;
 /// invalid-states review, findings 1 and 5).
+///
+/// After it ([`Self::end_viewers`]): every viewer is sent the run's output up
+/// to its last byte ([`flush_viewers`]), which is also its end notice, and
+/// then every connection is shut down (PR #68 review, finding 1). So a
+/// viewer that has seen the run end can rely on the terminal record being on
+/// disk: `attach; status` shows the run ended, `attach; export` the
+/// recording's end (it waits for the close).
 struct PtyTeardown {
     registry: ConnectionRegistry,
     effects: RunEffects,
@@ -2022,10 +2058,25 @@ struct PtyTeardown {
 }
 
 impl PtyTeardown {
-    fn run(&self) {
-        flush_viewers(&self.sink, run_end_flush());
-        self.registry.close();
+    /// Admission is closed first, so no one joins while the effects are
+    /// recorded and the terminal record is written.
+    fn record_effects(&self) {
+        self.registry.close_admission();
         self.effects.flush_and_stop();
+    }
+
+    fn end_viewers(&self) {
+        flush_viewers(&self.sink, run_end_flush(), true);
+        self.registry.close();
+    }
+
+    /// The run's record could not be written: every viewer is still sent the
+    /// run's output, but no end of it, and the connections are shut down, as
+    /// when a sidecar is lost. A watcher then knows it was cut off (84); a
+    /// controller's attach still exits 0, as it does after a lost sidecar.
+    fn interrupt_viewers(&self) {
+        flush_viewers(&self.sink, run_end_flush(), false);
+        self.registry.close();
     }
 }
 
@@ -2045,8 +2096,9 @@ fn run_end_flush() -> std::time::Duration {
 /// ring, so each viewer's sender ends once it has sent everything, and wait
 /// up to `within` for every viewer installed now (the controller's and the
 /// watchers') to have been sent it all. Shutting a connection before then
-/// would cut its client off short of the run's last bytes.
-fn flush_viewers(sink: &AttachSink, within: std::time::Duration) {
+/// would cut its client off short of the run's last bytes. With `end` false
+/// the ring is not finished: the viewers get the bytes and no end of them.
+fn flush_viewers(sink: &AttachSink, within: std::time::Duration, end: bool) {
     let (ring, cursors) = {
         let tee = lock(sink);
         let cursors: Vec<_> = tee
@@ -2057,8 +2109,13 @@ fn flush_viewers(sink: &AttachSink, within: std::time::Duration) {
             .collect();
         (Arc::clone(&tee.ring), cursors)
     };
-    ring.finish();
-    ring.wait_closed(&cursors, std::time::Instant::now() + within);
+    let until = std::time::Instant::now() + within;
+    if end {
+        ring.finish();
+        ring.wait_closed(&cursors, until);
+    } else {
+        ring.wait_drained(&cursors, until);
+    }
 }
 
 /// A change of who owns the PTY's input, with the controller epoch it
@@ -3625,6 +3682,57 @@ mod tests {
         assert!(lock(&sink).viewer.is_none());
     }
 
+    /// The run's end closes admission before the terminal record is written,
+    /// and leaves the connections already made until the viewers are ended:
+    /// a client that resolved the endpoint a moment before it went cannot
+    /// join in between.
+    #[test]
+    fn closed_admission_refuses_new_connections_and_keeps_live_ones() {
+        use crate::model::pty_control::HolderId;
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let registry = ConnectionRegistry::default();
+        let connection = |id| {
+            let (conn, peer) = UnixStream::pair().unwrap();
+            let entry = Registered {
+                retirement: Retirement::Viewer {
+                    conn: Arc::new(Mutex::new(Box::new(conn.try_clone().unwrap()))),
+                },
+                control: conn,
+            };
+            (HolderId::new(id), entry, peer)
+        };
+        let (first, entry, mut first_peer) = connection(1);
+        assert!(registry.insert(first, entry));
+
+        registry.close_admission();
+        let (late, entry, _late_peer) = connection(2);
+        assert!(
+            !registry.insert(late, entry),
+            "admitted after admission closed"
+        );
+
+        first_peer
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let live = first_peer.read(&mut byte).unwrap_err();
+        assert!(
+            matches!(
+                live.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "the live connection was shut down: {live:?}"
+        );
+        registry.close();
+        assert_eq!(
+            first_peer.read(&mut byte).unwrap(),
+            0,
+            "ended with the viewers"
+        );
+    }
+
     mod resume_placement {
         use super::*;
         use proptest::prelude::*;
@@ -3833,7 +3941,7 @@ mod tests {
         let end = client.read(&mut buf);
         let _ = release.send(());
         sender.join().unwrap();
-        teardown.run();
+        teardown.record_effects();
 
         assert_eq!(
             early, None,
@@ -3933,7 +4041,7 @@ mod tests {
         assert!(prompt, "human_control waited for meta.json");
 
         // The change is still recorded, in order, once the state root recovers.
-        teardown.run();
+        teardown.record_effects();
         assert_eq!(*lock(&control), PtyControl::HumanControl);
         let on_disk: Meta =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("meta.json")).unwrap())
@@ -3970,7 +4078,7 @@ mod tests {
             crate::model::pty_control::ControllerEpoch::new(1),
         );
         hooks.input_revoked(ControllerKind::Agent, 1, 2);
-        teardown.run();
+        teardown.record_effects();
         // Recorded by the time the teardown returns, without polling.
         assert_eq!(
             control_facts(dir.path()),
@@ -4069,7 +4177,7 @@ mod tests {
         let (ended_tx, ended) = std::sync::mpsc::channel();
         let run_end = std::thread::spawn(move || {
             let (state, _warning) = finished_recording(recording.thread.finish());
-            teardown.run();
+            teardown.record_effects();
             let _ = ended_tx.send(());
             state
         });
@@ -4162,7 +4270,7 @@ mod tests {
                 last_recorded: crate::recording::Sequence::new(4),
                 reason: StopReason::WriteFailed(io::ErrorKind::StorageFull),
             }));
-        teardown.run();
+        teardown.record_effects();
 
         let data: Vec<serde_json::Value> = crate::events::read_session_events(dir.path())
             .unwrap()
