@@ -1240,8 +1240,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().join("recording");
         let dir = parent.join("run");
+        // This test is about what the store publishes, not about the close
+        // bound, which has its own tests above. With the 5 s default it was
+        // observed to read as `Stalled` in the Nix check phase on rick-dev
+        // (aarch64-linux, cloud block volume, every test in parallel), where
+        // the store's fsynced segments can be slow; here the bound only has
+        // to end a real hang.
         let limits = RecorderLimits {
             segment_bytes: 256,
+            close_timeout: Duration::from_secs(120),
             ..RecorderLimits::default()
         };
         let thread =
