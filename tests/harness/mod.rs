@@ -656,24 +656,53 @@ fn poll_ended_ns(
     })
 }
 
-/// Wait until the session's PTY recording is not being closed: a run that has
-/// ended and still has its recording `Recording` has a sidecar closing it.
-/// Returns at once for a run that is going, or has no recording.
+/// Wait until the session's PTY recording is final: the run has ended, and
+/// no sidecar holds the session any more, closing the recording (a run that
+/// has ended, has a recording entry and is held by its sidecar is closing it:
+/// the sidecar's last write fills the entry in before it lets go). A session
+/// whose run has not ended is waited for too, so a reader that follows a
+/// viewer's end finds the run's end on disk, however late it is written.
+/// Returns once the run has ended for a run without a recording.
 #[allow(dead_code)]
 pub fn wait_recording_final(root: &Home, namespace: &str, session: &str) {
+    wait_recording(root, namespace, session, true)
+}
+
+/// [`wait_recording_final`] for a reader that may look at a run that is still
+/// going: it waits only while an ended run's recording is being closed.
+#[allow(dead_code)]
+pub fn wait_recording_not_closing(root: &Home, namespace: &str, session: &str) {
+    wait_recording(root, namespace, session, false)
+}
+
+fn wait_recording(root: &Home, namespace: &str, session: &str, ended: bool) {
     let path = root
         .path()
         .join(format!(".tendr/sessions/{namespace}/{session}/meta.json"));
+    let session_root = SessionRoot::new(root.path().join(".tendr/sessions"));
+    let namespace = Namespace::new(namespace).expect("test namespace is valid");
+    let name = SessionName::new(session).expect("test session name is valid");
     poll_until(HANG, Duration::from_millis(10), || {
         let meta = std::fs::read_to_string(&path)
             .ok()
             .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok());
-        let ended = meta
-            .as_ref()
-            .and_then(|m| m["status"].as_str())
-            .is_some_and(|status| status != "Starting" && status != "Running");
-        if ended && meta.is_some_and(|m| m["pty"]["recording"]["state"] == "Recording") {
-            Observation::Pending(format!("{session}'s recording is still closing"))
+        let Some(meta) = meta else {
+            return Observation::Pending(format!("{name}: no readable meta"));
+        };
+        if matches!(meta["status"].as_str(), None | Some("Starting" | "Running")) {
+            return if ended {
+                Observation::Pending(format!("{name}: the run has not ended"))
+            } else {
+                Observation::Ready(())
+            };
+        }
+        let closing = !meta["pty"]["recording"].is_null()
+            && meta["pty"]["recording"].get("deleted_at").is_none()
+            && session::open_raw(&session_root, &namespace, &name)
+                .and_then(|dir| session::is_locked(&dir))
+                .unwrap_or(false);
+        if closing {
+            Observation::Pending(format!("{name}: its recording is still closing"))
         } else {
             Observation::Ready(())
         }

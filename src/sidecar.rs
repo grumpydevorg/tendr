@@ -1093,6 +1093,21 @@ fn setup_pty_stdin_forwarding(
     Ok(())
 }
 
+/// Test-only gate before the run's terminal record, so a test can observe a
+/// run whose child has exited and whose viewers have not yet seen its end.
+/// The sidecar creates `<gate>.reached` and waits for the file named by
+/// `TENDR_TEST_TERMINAL_GATE` (bounded). Debug builds only.
+fn test_terminal_gate() {
+    if cfg!(debug_assertions) {
+        if let Some(gate) = std::env::var_os("TENDR_TEST_TERMINAL_GATE") {
+            let mut reached = gate.clone();
+            reached.push(".reached");
+            let _ = std::fs::write(reached, b"");
+            wait_for_gate_file("TENDR_TEST_TERMINAL_GATE");
+        }
+    }
+}
+
 /// Test-only gate between the terminal meta write and the lock release, so a
 /// test can observe a session that is terminal but still locked (#91). Waits
 /// for the file named by `TENDR_TEST_UNLOCK_GATE` (bounded). Debug builds only.
@@ -2007,14 +2022,21 @@ impl ConnectionRegistry {
     }
 }
 
-/// Ends a PTY session's attach side when its run ends, before the terminal
-/// record is written: every viewer is first sent the run's output up to its
-/// last byte ([`flush_viewers`]), then every connection is shut down (PR #68
-/// review, finding 1), and the run's side effects already decided are
-/// recorded, so they precede the terminal event and meta write. The effects
-/// thread then stops, so nothing reaches the session paths after the
-/// terminal record, when they may belong to a replacement run (finding 3;
+/// Ends a PTY session's attach side when its run ends, in two steps around
+/// the terminal record.
+///
+/// Before it ([`Self::record_effects`]): the run's side effects already
+/// decided are recorded, so they precede the terminal event and meta write.
+/// The effects thread then stops, so nothing reaches the session paths after
+/// the terminal record, when they may belong to a replacement run (finding 3;
 /// invalid-states review, findings 1 and 5).
+///
+/// After it ([`Self::end_viewers`]): every viewer is sent the run's output up
+/// to its last byte ([`flush_viewers`]), which is also its end notice, and
+/// then every connection is shut down (PR #68 review, finding 1). So a
+/// viewer that has seen the run end can rely on the terminal record being on
+/// disk: `attach; status` shows the run ended, `attach; export` the
+/// recording's end (it waits for the close).
 struct PtyTeardown {
     registry: ConnectionRegistry,
     effects: RunEffects,
@@ -2022,10 +2044,20 @@ struct PtyTeardown {
 }
 
 impl PtyTeardown {
-    fn run(&self) {
+    fn record_effects(&self) {
+        self.effects.flush_and_stop();
+    }
+
+    fn end_viewers(&self) {
         flush_viewers(&self.sink, run_end_flush());
         self.registry.close();
-        self.effects.flush_and_stop();
+    }
+
+    /// Both steps, viewers first, as the unit tests want them.
+    #[cfg(all(test, unix))]
+    fn run(&self) {
+        self.end_viewers();
+        self.record_effects();
     }
 }
 

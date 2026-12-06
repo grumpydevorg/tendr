@@ -560,3 +560,93 @@ fn a_sidecar_from_before_the_end_of_output_keeps_the_run_end_verdict() {
     );
     assert_eq!(*hellos.lock().unwrap(), [vec![3, 4], vec![2, 4]]);
 }
+
+/// A watcher whose attach has ended can rely on the run's end being on disk:
+/// the session ends its viewers after the terminal record, not before. With
+/// the sidecar held just before that record, the attach must still be
+/// running; once released, `meta.json` is terminal the moment the attach
+/// exits, and `export` waits for the recording's close and returns it whole.
+#[test]
+fn a_viewers_end_implies_the_terminal_record_and_export_gets_the_whole_recording() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let go = root.path().join("go");
+    let terminal_gate = root.path().join("terminal-gate");
+    let _open_terminal = harness::OpenGate(terminal_gate.clone());
+    let sync_gate = root.path().join("sync-gate");
+    let _open_sync = harness::OpenGate(sync_gate.clone());
+    let (flush_key, flush) = run_end_flush_outlasting_load();
+    // The close lasts until the test opens its gate, however long that takes.
+    let long = (3 * HANG).as_millis().to_string();
+    let gate_bound = (4 * HANG).as_millis().to_string();
+    start(
+        &root,
+        "viewer-end",
+        &ticking_then(&go, "printf LAST-WORDS"),
+        &[
+            (flush_key, &flush),
+            ("TENDR_TEST_TERMINAL_GATE", terminal_gate.to_str().unwrap()),
+            (
+                "TENDR_TEST_RECORDING_SYNC_GATE",
+                sync_gate.to_str().unwrap(),
+            ),
+            ("TENDR_TEST_RECORDING_CLOSE_TIMEOUT_MS", &long),
+            ("TENDR_TEST_GATE_BOUND_MS", &gate_bound),
+        ],
+    );
+
+    let mut child = attach(&root, "viewer-end", Stdio::null(), &[]);
+    let mut stdout = child.stdout.take().unwrap();
+    let mut out = read_until(&mut stdout, "tick");
+    touch(&go);
+    // The child has ended and the sidecar waits before its terminal record.
+    let reached = root.path().join("terminal-gate.reached");
+    harness::poll_path_exists(&reached, HANG, Duration::from_millis(20)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the attach ended before the run's terminal record was written"
+    );
+    let meta = std::fs::read_to_string(session_dir(&root, "viewer-end").join("meta.json")).unwrap();
+    assert!(meta.contains("\"Running\""), "{meta}");
+
+    touch(&terminal_gate);
+    stdout.read_to_end(&mut out).unwrap();
+    let (code, stderr) = finish(child);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+
+    // Terminal the moment the attach has exited, with the close still held.
+    let meta: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(session_dir(&root, "viewer-end").join("meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meta["status"], "Exited", "{meta}");
+    assert_eq!(meta["pty"]["recording"]["state"], "Recording", "{meta}");
+
+    let mut export = Command::new(assert_cmd::cargo::cargo_bin("tendr"))
+        .env("HOME", root.path())
+        .arg("export")
+        .arg(session_dir(&root, "viewer-end"))
+        .args(["--format", "asciicast"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = std::io::BufReader::new(export.stderr.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut stderr, &mut line).unwrap();
+    assert!(line.contains("waiting for the run's sidecar"), "{line:?}");
+    assert!(export.try_wait().unwrap().is_none(), "export did not wait");
+
+    touch(&sync_gate);
+    let status = export.wait().unwrap();
+    let mut cast = String::new();
+    export
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut cast)
+        .unwrap();
+    assert!(status.success());
+    assert!(cast.contains("LAST-WORDS"), "{cast}");
+}
