@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A slow disk no longer loses a PTY recording's tail at the end of a
+  run.** When the run ended, the recording waited a fixed 5 s for storage to
+  write and sync what was queued, and declared it `stalled` if storage was
+  not done, even when it was working and only slow, as with an fsync per
+  segment on a network volume. It now waits while any append or sync keeps
+  completing, and declares `stalled` when none completes for 5 s, or when
+  closing has taken 30 s in all.
+
 ## v0.9.0 — Windows PTY sessions and attach
 
 ### Added

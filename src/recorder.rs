@@ -34,8 +34,15 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 64 << 20;
 pub const DEFAULT_MAX_BYTES: u64 = 1 << 30;
 /// Stop recording if this many payload bytes are waiting for storage.
 pub const DEFAULT_BACKLOG_BYTES: usize = 16 << 20;
-/// How long closing waits for storage before declaring it stalled.
+/// How long closing waits for storage to make progress (complete an append,
+/// a sync or a segment publication) before declaring it stalled.
 pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Closing waits at most this many [`RecorderLimits::close_timeout`]s in all,
+/// however steadily storage progresses. The close timeout alone bounds how
+/// long a stuck disk is waited on; this cap (30 s by default) only stops a
+/// disk that trickles forever from holding up the end of a run. It is a
+/// plain multiple so that a test's short close timeout scales it down too.
+const CLOSE_CAP_TIMEOUTS: u32 = 6;
 /// Longest interval between syncs while records are being appended.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -46,6 +53,10 @@ pub struct RecorderLimits {
     /// Every segment byte counts, headers included.
     pub max_bytes: u64,
     pub backlog_bytes: usize,
+    /// How long closing tolerates storage completing nothing, counted from
+    /// the later of the close and the last completed append, sync or
+    /// publication; closing waits at most [`CLOSE_CAP_TIMEOUTS`] times this
+    /// in all.
     pub close_timeout: Duration,
 }
 
@@ -69,7 +80,8 @@ pub enum StopReason {
     WriteFailed(io::ErrorKind),
     /// Storage fell [`RecorderLimits::backlog_bytes`] behind.
     BacklogFull,
-    /// Storage had not finished when the recording closed.
+    /// Storage completed nothing for [`RecorderLimits::close_timeout`] at
+    /// close, or kept trickling past the overall close cap.
     Stalled,
 }
 
@@ -320,6 +332,8 @@ struct State {
     stopped: Option<Stopped>,
     /// Taken by the stop that reports.
     on_stop: Option<StopReport>,
+    /// When the writer last completed an append, a sync or a publication.
+    progress: Instant,
     writer_done: bool,
 }
 
@@ -420,6 +434,7 @@ impl RecorderThread {
                 segments: 0,
                 stopped: None,
                 on_stop: Some(Box::new(on_stop)),
+                progress: Instant::now(),
                 writer_done: false,
             }),
             work: Condvar::new(),
@@ -454,9 +469,12 @@ impl RecorderThread {
     }
 
     /// Accept nothing further, append what is queued, sync, and return how the
-    /// recording ended. Storage still busy after
-    /// [`RecorderLimits::close_timeout`] stops the recording as
-    /// [`StopReason::Stalled`]. Any stop has been reported when this returns.
+    /// recording ended. Closing keeps waiting while storage keeps completing
+    /// appends and syncs; storage that completes none for
+    /// [`RecorderLimits::close_timeout`], or that has not finished
+    /// `CLOSE_CAP_TIMEOUTS` close timeouts after the close began, stops the
+    /// recording as [`StopReason::Stalled`]. Any stop has been reported when
+    /// this returns.
     #[must_use]
     pub fn finish(self) -> RecorderSummary {
         let shared = &self.recorder.shared;
@@ -465,10 +483,21 @@ impl RecorderThread {
         state.accepting = false;
         shared.work.notify_all();
 
-        let deadline = Instant::now() + timeout;
-        state = wait_until(shared, state, deadline, |s| s.writer_done);
-        if !state.writer_done {
-            shared.stop(&mut state, StopReason::Stalled);
+        let began = Instant::now();
+        let cap = began + timeout.saturating_mul(CLOSE_CAP_TIMEOUTS);
+        while !state.writer_done {
+            // Progress before the close does not count against the stall.
+            let deadline = (state.progress.max(began) + timeout).min(cap);
+            let now = Instant::now();
+            if now >= deadline {
+                shared.stop(&mut state, StopReason::Stalled);
+                break;
+            }
+            state = shared
+                .settled
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
 
         RecorderSummary {
@@ -478,27 +507,6 @@ impl RecorderThread {
             segments: state.segments,
         }
     }
-}
-
-/// Wait on `settled` until `done` holds or `deadline` passes.
-fn wait_until<'a>(
-    shared: &'a Shared,
-    mut state: std::sync::MutexGuard<'a, State>,
-    deadline: Instant,
-    done: impl Fn(&State) -> bool,
-) -> std::sync::MutexGuard<'a, State> {
-    while !done(&state) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        state = shared
-            .settled
-            .wait_timeout(state, deadline - now)
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0;
-    }
-    state
 }
 
 impl Recorder {
@@ -622,6 +630,7 @@ impl<'a, S: SegmentStore> Writer<'a, S> {
                 break;
             }
             state.appended = Some(sequence);
+            state.progress = Instant::now();
             drop(state);
             self.last_appended = Some(sequence);
 
@@ -720,7 +729,9 @@ impl<'a, S: SegmentStore> Writer<'a, S> {
         self.file = Some(file);
         self.segment_len = len;
         self.total_len += len;
-        self.shared.lock().segments = index + 1;
+        let mut state = self.shared.lock();
+        state.segments = index + 1;
+        state.progress = Instant::now();
         Ok(())
     }
 
@@ -754,7 +765,9 @@ impl<'a, S: SegmentStore> Writer<'a, S> {
         file.sync().map_err(write_failed)?;
         self.unsynced = false;
         self.last_sync = Instant::now();
-        self.shared.lock().synced = self.last_appended;
+        let mut state = self.shared.lock();
+        state.synced = self.last_appended;
+        state.progress = self.last_sync;
         Ok(())
     }
 }
@@ -802,6 +815,8 @@ mod tests {
         gate: Option<Gate>,
         /// Writes that have reached the gate.
         at_gate: Arc<std::sync::atomic::AtomicUsize>,
+        /// How long each write takes: slow but working storage.
+        write_delay: Duration,
     }
 
     impl MemoryStore {
@@ -844,6 +859,7 @@ mod tests {
                     open = cv.wait(open).unwrap();
                 }
             }
+            std::thread::sleep(self.store.write_delay);
             let written = self.store.total_bytes();
             if self
                 .store
@@ -1205,6 +1221,78 @@ mod tests {
             })
         );
         open(&gate);
+    }
+
+    /// Storage that is slow but keeps completing appends is not stalled: only
+    /// the time with nothing completed counts against the close timeout.
+    #[test]
+    fn slow_storage_that_keeps_progressing_at_close_is_not_stalled() {
+        let store = MemoryStore {
+            write_delay: Duration::from_millis(50),
+            ..MemoryStore::default()
+        };
+        let limits = RecorderLimits {
+            close_timeout: Duration::from_millis(600),
+            ..RecorderLimits::default()
+        };
+        let thread = RecorderThread::start(header(), store.clone(), limits, |stop| {
+            panic!("no stop expected, got {stop:?}")
+        });
+        let recorder = thread.recorder();
+        for i in 0..24u8 {
+            recorder.output(&[i; 8]);
+        }
+
+        // Draining takes about 1.2 s: twice the close timeout, inside the cap.
+        let began = Instant::now();
+        let summary = thread.finish();
+        assert!(
+            began.elapsed() > limits.close_timeout,
+            "the close outlasted the timeout, so only progress kept it waiting"
+        );
+        assert_eq!(summary.stopped, None);
+        assert_eq!(summary.last_recorded.map(Sequence::get), Some(24));
+        assert_eq!(summary.last_synced, summary.last_recorded);
+        assert_eq!(store.decoded().records.len(), 24);
+    }
+
+    /// Progress does not extend the close without limit: storage that trickles
+    /// on past the cap is declared stalled, at the last completed append.
+    #[test]
+    fn storage_that_trickles_past_the_close_cap_is_declared_stopped() {
+        let store = MemoryStore {
+            write_delay: Duration::from_millis(50),
+            ..MemoryStore::default()
+        };
+        let limits = RecorderLimits {
+            close_timeout: Duration::from_millis(400),
+            ..RecorderLimits::default()
+        };
+        let cap = limits.close_timeout * CLOSE_CAP_TIMEOUTS;
+        let thread = RecorderThread::start(header(), store.clone(), limits, |_| {});
+        let recorder = thread.recorder();
+        // 200 writes would take 10 s, far past the cap.
+        for i in 0..200u8 {
+            recorder.output(&[i; 8]);
+        }
+
+        let began = Instant::now();
+        let summary = thread.finish();
+        let took = began.elapsed();
+        let stop = summary.stopped.expect("stalled at the cap");
+        assert_eq!(stop.reason, StopReason::Stalled);
+        assert!(
+            took >= cap,
+            "waited the whole cap, not one timeout ({took:?})"
+        );
+        assert!(took < cap * 3, "and no longer ({took:?})");
+        let appended = stop.last_recorded.expect("storage had made progress");
+        assert!(appended.get() < 200, "the tail was not recorded");
+        assert_eq!(
+            last_sequence(&store.decoded()),
+            Some(appended),
+            "the report names the recording's real last record"
+        );
     }
 
     /// The stop report has run by the time `finish` returns, even for a stop
