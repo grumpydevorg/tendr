@@ -106,7 +106,7 @@ the lock:
 |---|---|---|---|
 | running | `Running` | `Recording` | sidecar |
 | the child exits | terminal, event first, then meta ([07](07-event-protocol.md#36-write-ahead-ordering)) | still `Recording`: the close is under way | sidecar, holding the lock |
-| the close ends | unchanged | `Complete`, or `Stopped` with its sequences | sidecar, a second meta write that changes only the recording's entry (and the warning of a stop), still holding the lock; then it releases the lock |
+| the close ends | unchanged | `Complete`, or `Stopped` with its sequences | sidecar, a second meta write that changes only the recording's entry (and the warning of a stop in the close), still holding the lock; then it releases the lock |
 | the sidecar died mid-close | unchanged | `Recording`, lock free: a reader stops it as `Stopped` with reason `sidecar_lost` | the first reader, under the lock: `status`, `kill`, `export`, `prune` |
 
 So a terminal `meta.json` means the run is over, and says nothing more about

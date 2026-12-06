@@ -252,7 +252,7 @@ and only then closes the recording, which on a slow disk can take up to 30 s
 (the recorder's close cap). So terminal meta means the run is final, not the
 recording: `pty.recording.state` is still `Recording` until the sidecar,
 still holding the session lock, writes a second meta that changes only the
-recording's entry (and the warning of a stop) to `Complete` or `Stopped`,
+recording's entry (and the warning of a stop in the close) to `Complete` or `Stopped`,
 and then releases the lock.
 
 - The terminal event stays the run's last event. A recording that stops
