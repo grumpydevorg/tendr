@@ -3463,6 +3463,19 @@ fn stopped_state(
     }
 }
 
+/// The run warning for a recording that stopped early.
+fn recording_stop_warning(stopped: crate::recorder::Stopped) -> String {
+    let at = stopped.last_recorded.map_or_else(
+        || "before its first record".to_owned(),
+        |s| format!("at sequence {}", s.get()),
+    );
+    let cause = match stopped.reason {
+        StopReason::WriteFailed(kind) => format!("write_failed: {kind:?}"),
+        reason => reason.as_str().to_owned(),
+    };
+    format!("recording stopped {at} ({cause}); later output was not recorded")
+}
+
 /// The recording's final state, and a run warning if it stopped early.
 fn finished_recording(summary: RecorderSummary) -> (RecordingState, Option<String>) {
     let Some(stopped) = summary.stopped else {
@@ -3474,19 +3487,9 @@ fn finished_recording(summary: RecorderSummary) -> (RecordingState, Option<Strin
             None,
         );
     };
-    let at = stopped.last_recorded.map_or_else(
-        || "before its first record".to_owned(),
-        |s| format!("at sequence {}", s.get()),
-    );
-    let cause = match stopped.reason {
-        StopReason::WriteFailed(kind) => format!("write_failed: {kind:?}"),
-        reason => reason.as_str().to_owned(),
-    };
     (
         stopped_state(stopped, summary.last_synced),
-        Some(format!(
-            "recording stopped {at} ({cause}); later output was not recorded"
-        )),
+        Some(recording_stop_warning(stopped)),
     )
 }
 

@@ -35,10 +35,10 @@ use super::ready_check::ReadyCheck;
 use super::{
     AttachEndpoint, AttachSink, AttachSocketCleanup, LifecycleEvents, META_WRITE, PtyInput,
     PtyRecordingRun, PtyTeardown, ReadyWriter, StopGate, capture_stream, capture_stream_with_tee,
-    collect_warnings, deliver_ready, finished_recording, lock, run_on_exit_hooks,
-    setup_kill_watcher, setup_orphan_reaper, setup_pty_stdin_forwarding, setup_stdin_forwarding,
-    setup_timeout, stopped_state, test_abort_point, test_fault, test_pty_read_delay,
-    test_unlock_gate,
+    collect_warnings, deliver_ready, finished_recording, lock, recording_stop_warning,
+    run_on_exit_hooks, setup_kill_watcher, setup_orphan_reaper, setup_pty_stdin_forwarding,
+    setup_stdin_forwarding, setup_timeout, stopped_state, test_abort_point, test_fault,
+    test_pty_read_delay, test_unlock_gate,
 };
 use super::{
     AttachPools, ConnectionRegistry, PtyDevice, RetireWaits, RunEffects, SidecarControlHooks,
@@ -108,6 +108,8 @@ struct RunCore {
     /// is final when the terminal record is written, the recording only when
     /// its close is.
     recording: Option<PtyRecordingRun>,
+    /// The warning of a recording that stopped in the run is in `meta`.
+    stop_warned: bool,
     /// Stops the timeout and kill-request watchers once the run is ending.
     watch_cancel: Arc<AtomicBool>,
     /// Orders stops and orphan reaping before the run's end.
@@ -186,6 +188,7 @@ impl SupervisedRun<Spawned> {
                 stdin_errors: Arc::new(Mutex::new(Vec::new())),
                 pty: attach.map(PtySide::Bound),
                 recording: None,
+                stop_warned: false,
                 watch_cancel: Arc::new(AtomicBool::new(false)),
                 stops: StopGate::default(),
                 adopts_orphans,
@@ -487,6 +490,23 @@ impl RunCore {
         }
     }
 
+    /// A recording that stopped while the run ran is a warning on the run's
+    /// terminal record, as before the close moved after it. One that stops
+    /// in the close is warned of by [`Self::close_recording`].
+    fn warn_of_recording_stop(&mut self) {
+        if self.stop_warned {
+            return;
+        }
+        if let Some(stopped) = self
+            .recording
+            .as_ref()
+            .and_then(|run| run.thread.recorder().stopped())
+        {
+            self.meta.add_warning(recording_stop_warning(stopped));
+            self.stop_warned = true;
+        }
+    }
+
     /// Close the run's PTY recording at what it holds, after the run's
     /// terminal record: the recording is the one thing a run still has open
     /// when it has ended. Bounded by the recorder's close cap
@@ -494,7 +514,7 @@ impl RunCore {
     /// progress, so on a slow disk this can take that long. `persist` writes
     /// the recording's end to `meta.json`, still holding the session lock,
     /// as a second write that changes nothing the terminal record said but
-    /// the recording's entry and the warning of a stop. A recording that
+    /// the recording's entry and the warning of a stop in the close. A recording that
     /// stops during the close is reported there only: the run's terminal
     /// event is its last, so no `recording.stopped` event follows it.
     fn close_recording(&mut self, persist: bool) {
@@ -509,7 +529,7 @@ impl RunCore {
             state,
             deleted_at: None,
         });
-        if let Some(warning) = warning {
+        if let Some(warning) = warning.filter(|_| !self.stop_warned) {
             self.meta.add_warning(warning);
         }
         if !persist {
@@ -693,6 +713,7 @@ impl RunCore {
         // End the attach side: viewers get the run's end now, with its
         // terminal record, not after the recording's close.
         self.clean_up_control_files();
+        self.warn_of_recording_stop();
         // Breadcrumb no longer needed: meta carries the child identity.
         let _ = std::fs::remove_file(dir.join("child_pid"));
         for warning in collect_warnings(&self.stdin_errors) {
@@ -791,6 +812,7 @@ impl RunCore {
             self.meta.add_warning(note.clone());
         }
         self.clean_up_control_files();
+        self.warn_of_recording_stop();
         for warning in collect_warnings(&self.stdin_errors) {
             self.meta.add_warning(warning);
         }

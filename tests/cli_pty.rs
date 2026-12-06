@@ -3543,7 +3543,10 @@ fn recording_dir(root: &Home, session: &str) -> std::path::PathBuf {
         .join(dir)
 }
 
+/// The session's recording, decoded. A run that has ended has its recording
+/// closed after its terminal record, so this waits for that first.
 fn decode_session_recording(root: &Home, session: &str) -> tendr::recording::DecodedRecording {
+    harness::wait_recording_final(root, "default", session);
     let dir = recording_dir(root, session);
     let files = tendr::recorder::DirectoryStore::segments(&dir).unwrap();
     let bytes: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();

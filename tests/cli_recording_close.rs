@@ -14,7 +14,7 @@ mod harness;
 use harness::Home;
 
 use harness::{HANG, Observation, OpenGate, poll_until, read_events, tendr, wait_log_tail};
-use harness::{recorded_output, wait_running, wait_terminal, wait_terminal_quiescent};
+use harness::{recorded_output, wait_run_ended, wait_running, wait_terminal_quiescent};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -113,7 +113,7 @@ fn kill_returns_while_the_recording_is_still_closing() {
     assert_eq!(recording_state(&killed), "Recording", "{killed}");
 
     // The same on disk, with the sidecar holding the session for the close.
-    let meta = wait_terminal(&root, "k1");
+    let meta = wait_run_ended(&root, "k1");
     assert_eq!(recording_state(&meta), "Recording", "{meta}");
     let dir = tendr::session::open_raw(
         &tendr::session::SessionRoot::new(root.path().join(".tendr/sessions")),
@@ -185,7 +185,7 @@ fn export_waits_for_the_close_then_succeeds() {
     let _open = OpenGate(gate.clone());
 
     start_held(&root, "e1", &gate, "echo exported-text");
-    let meta = wait_terminal(&root, "e1");
+    let meta = wait_run_ended(&root, "e1");
     assert_eq!(recording_state(&meta), "Recording", "{meta}");
 
     let mut export = Command::new(assert_cmd::cargo::cargo_bin("tendr"))
@@ -225,7 +225,7 @@ fn export_fails_when_the_recording_stays_open() {
     let _open = OpenGate(gate.clone());
 
     start_held(&root, "e2", &gate, "echo hi");
-    wait_terminal(&root, "e2");
+    wait_run_ended(&root, "e2");
 
     let out = tendr(&root)
         .env("TENDR_TEST_EXPORT_WAIT_MS", "300")
@@ -403,7 +403,7 @@ fn prune_keeps_a_recording_that_is_still_closing() {
     let _open = OpenGate(gate.clone());
 
     start_held(&root, "p1", &gate, "echo hi");
-    wait_terminal(&root, "p1");
+    wait_run_ended(&root, "p1");
 
     let out = tendr(&root)
         .args(["prune", "--recordings-max", "0"])
