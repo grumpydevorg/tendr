@@ -112,7 +112,7 @@ once used.
 
 | Path | Purpose | Lifetime |
 |---|---|---|
-| `lock` | Held by the sidecar for the whole run; reconciliation takes it once the sidecar is gone. | Stays; only the lock matters. |
+| `lock` | Held by the sidecar for the whole run, and for the close of a PTY run's recording after it; reconciliation takes it once the sidecar is gone. | Stays; only the lock matters. |
 | `launch_spec.json` | The launch request from `start` to the sidecar. | The sidecar deletes it after reading. |
 | `generation` | The next generation number after `--replace`. | The sidecar deletes it after reading. |
 | `child_pid` | Child identity, written right after spawn, for crash recovery. | Removed once the exit is recorded. |

@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Changed
+
+- **A PTY run's terminal `meta.json` no longer means its recording is
+  final.** The sidecar now closes the recording after it writes the run's
+  terminal event and terminal meta, not before, still holding the session
+  lock, and then writes the recording's end (`Complete`, or `Stopped` with
+  its sequences) in a second meta write. Until then a run that has ended
+  shows `pty.recording.state: Recording`, and with the session lock held
+  that means the recording is closing, which on a slow disk can take up to
+  30 s. Anything that read a PTY run's recording as final the moment its
+  run was terminal must now wait for `Complete` or `Stopped`. The event log
+  is unchanged: the terminal event is still the run's last, and a recording
+  that stops in its close has no `recording.stopped` event, only `meta.json`.
+- `kill` and `wait` return when the run has ended, not when its recording
+  has closed, and `start --replace` no longer waits for a recording close:
+  once it has seen the old sidecar hold the session for 2 s with the run ended and
+  a recording, it stops that sidecar and replaces the session (the old sidecar's
+  `--on-exit` hooks are skipped or cut short then).
+- `tendr export` of a recording whose run has ended but is still being
+  closed waits for the close (up to 35 s), then exports it, and exits 1
+  saying the recording is still closing if that wait runs out.
+- A sidecar that dies while closing the recording leaves the run as it
+  ended and the recording `Recording` with no lock held. The first of
+  `status`, `kill`, `export` or `prune` to see that marks the recording
+  `Stopped` with reason `sidecar_lost`, in `meta.json` only (also `wait`, foreground
+  `run`, and `prune` for a recording it deletes). Healing a run from its terminal
+  event marks the recording `sidecar_lost` too, where it marked `end_unrecorded`,
+  which is no longer written (it still reads); so a 0.9.0 sidecar that died in
+  the write-ahead window is now labelled `sidecar_lost`.
+- Foreground `run` waits for the close (up to 35 s), as `export` does, since its
+  sidecar may not outlive it. `wait` and `kill` still wait the 2 s release grace
+  and then return without a warning while a recording is closing. A recording
+  that stopped during the run gets its `last_synced_sequence` in the second write.
+- Read a PTY run's state through `tendr status`, not raw `meta.json`: `Recording`
+  on an ended run is a close in progress or, with no lock held, a lost sidecar
+  that the next `tendr` reader settles. With a 0.9.0 client against a new sidecar,
+  `export` can export an unclosed recording and `--replace` can time out on a long
+  close.
+
 ### Fixed
 
 - **A slow disk no longer loses a PTY recording's tail at the end of a
@@ -10,8 +49,7 @@
   not done, even when it was working and only slow, as a network volume can
   be. It now waits while any append or sync keeps
   completing, and declares `stalled` when none completes for 5 s, or when
-  closing has taken 30 s in all. `kill` and `start --replace` wait up to 30 s
-  longer for a PTY run whose recording is still closing.
+  closing has taken 30 s in all.
 
 ## v0.9.0 — Windows PTY sessions and attach
 

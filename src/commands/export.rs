@@ -25,6 +25,7 @@ pub struct ExportOptions {
 }
 
 pub fn cmd_export(options: &ExportOptions) -> anyhow::Result<()> {
+    await_close(&options.path)?;
     let loaded = load(&options.path)?;
     let cast = match options.format {
         ExportFormat::Asciicast => asciicast(&loaded.recording)?,
@@ -38,6 +39,59 @@ pub fn cmd_export(options: &ExportOptions) -> anyhow::Result<()> {
         eprintln!("tendr: {note}");
     }
     Ok(())
+}
+
+/// Wait while `path` is the recording of a run that has ended, whose sidecar
+/// is still closing it (the sidecar holds the session): the segments are not
+/// final until it is done, and the close can take a slow disk many seconds.
+/// A sidecar that died mid-close leaves no one to finish it: the recording is
+/// stopped as `sidecar_lost`, in `meta.json`, and what is on disk is
+/// exported; so it is if `meta.json` cannot be written to settle that (a
+/// read-only or foreign-owned session), with a warning. A recording outside a
+/// session's directory, or of a run still going, is exported as it is.
+///
+/// # Errors
+/// The recording is still being closed when [`tendr::reconcile::close_wait`]
+/// passes.
+fn await_close(path: &Path) -> anyhow::Result<()> {
+    let Some(session) = tendr::session::enclosing(path) else {
+        return Ok(());
+    };
+    let Ok(mut meta) = tendr::session::read_meta(&session) else {
+        return Ok(());
+    };
+    let Some(recording) = meta.pty().and_then(|pty| pty.recording.as_ref()) else {
+        return Ok(());
+    };
+    let recording_dir = session.path().join(&recording.dir);
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return Ok(());
+    };
+    if !(path.starts_with(&recording_dir) || recording_dir.starts_with(&path)) {
+        return Ok(());
+    }
+
+    let within = tendr::reconcile::close_wait();
+    let announce = || eprintln!("{}", tendr::reconcile::CLOSING_NOTICE);
+    match tendr::reconcile::await_recording_close(&session, &mut meta, within, announce) {
+        Ok(true) => Ok(()),
+        Ok(false) => anyhow::bail!(
+            "the recording is still closing: its run has ended, but its sidecar has not \
+             finished writing the recording after {} s; try again shortly",
+            within.as_secs_f32().round()
+        ),
+        Err(e) => {
+            // What is on disk is exported either way; the warning is for a
+            // recording that this left `Recording` in `meta.json`.
+            if meta.recording_open() {
+                eprintln!(
+                    "tendr: could not settle the recording's state in meta.json ({e}); \
+                     exporting what is on disk"
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 /// A decoded recording and the segment files it came from.

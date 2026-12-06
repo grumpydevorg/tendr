@@ -20,6 +20,8 @@ mod output_ring;
 mod pipe_framer;
 mod ready_check;
 mod supervised_run;
+#[cfg(debug_assertions)]
+mod test_store;
 use output_ring::OutputRing;
 use pipe_framer::PipeFramer;
 use ready_check::OutputMatcher;
@@ -977,7 +979,9 @@ impl Fact {
 /// Test-only crash injection: `TENDR_TEST_ABORT=<point>` aborts the sidecar
 /// there, a true crash that skips the lifecycle guard (WAL ordering, orphan
 /// recovery). Points: `after_spawn`, `after_running`, `before_terminal_event`,
-/// `before_terminal_meta`. Compiled into debug builds only; release sidecars
+/// `before_terminal_meta`, `before_recording_close` (the terminal record is
+/// written, the PTY recording not yet closed). Compiled into debug builds
+/// only; release sidecars
 /// ignore the variable entirely.
 fn test_abort_point(point: &str) {
     if cfg!(debug_assertions) && std::env::var("TENDR_TEST_ABORT").as_deref() == Ok(point) {
@@ -989,6 +993,7 @@ fn test_abort_point(point: &str) {
 /// comma-separated list of points that return an injected error;
 /// `TENDR_TEST_PANIC` names points that panic. The points are the
 /// [`SidecarStep`] wire names plus `ready_rewrite`, `terminal_meta`,
+/// `recording_meta` (the write of the recording's end),
 /// `failure_record` and `output_log_write` (every write to `output.log`). If
 /// `TENDR_TEST_FAULT_GATE` names a file, a named point
 /// first waits for it (bounded), so a test can let the child reach a known
@@ -3389,7 +3394,7 @@ fn start_pty_recording(
         term,
     };
 
-    let store = crate::recorder::DirectoryStore::new(session_dir.join(&dir));
+    let store = run_store(session_dir.join(&dir));
     // Runs at the stop, with the recorder locked: only queue it.
     let thread = RecorderThread::start(header, store, limits, move |stopped| {
         let _ = effects.send(RunEffect::RecordingStopped(stopped));
@@ -3401,8 +3406,23 @@ fn start_pty_recording(
     })
 }
 
+/// The segment store of a run's recording: the run's directory. A debug
+/// build wraps it so a test can hold the recording's close open
+/// (`TENDR_TEST_RECORDING_SYNC_GATE`, see `test_store`).
+#[cfg(debug_assertions)]
+fn run_store(dir: PathBuf) -> test_store::GatedStore<crate::recorder::DirectoryStore> {
+    test_store::GatedStore(crate::recorder::DirectoryStore::new(dir))
+}
+
+#[cfg(not(debug_assertions))]
+fn run_store(dir: PathBuf) -> crate::recorder::DirectoryStore {
+    crate::recorder::DirectoryStore::new(dir)
+}
+
 /// Recording limits. Debug builds accept `TENDR_TEST_RECORDING_MAX_BYTES` so
-/// tests can reach the size limit.
+/// tests can reach the size limit, and `TENDR_TEST_RECORDING_CLOSE_TIMEOUT_MS`
+/// so tests that hold the close open are not stalled out of it by a loaded
+/// machine.
 fn recorder_limits() -> crate::recorder::RecorderLimits {
     let mut limits = crate::recorder::RecorderLimits::default();
     if cfg!(debug_assertions) {
@@ -3413,6 +3433,10 @@ fn recorder_limits() -> crate::recorder::RecorderLimits {
             limits.max_bytes = max;
         }
     }
+    limits.close_timeout = crate::test_timer::or_env(
+        "TENDR_TEST_RECORDING_CLOSE_TIMEOUT_MS",
+        limits.close_timeout,
+    );
     limits
 }
 
@@ -3439,6 +3463,19 @@ fn stopped_state(
     }
 }
 
+/// The run warning for a recording that stopped early.
+fn recording_stop_warning(stopped: crate::recorder::Stopped) -> String {
+    let at = stopped.last_recorded.map_or_else(
+        || "before its first record".to_owned(),
+        |s| format!("at sequence {}", s.get()),
+    );
+    let cause = match stopped.reason {
+        StopReason::WriteFailed(kind) => format!("write_failed: {kind:?}"),
+        reason => reason.as_str().to_owned(),
+    };
+    format!("recording stopped {at} ({cause}); later output was not recorded")
+}
+
 /// The recording's final state, and a run warning if it stopped early.
 fn finished_recording(summary: RecorderSummary) -> (RecordingState, Option<String>) {
     let Some(stopped) = summary.stopped else {
@@ -3450,19 +3487,9 @@ fn finished_recording(summary: RecorderSummary) -> (RecordingState, Option<Strin
             None,
         );
     };
-    let at = stopped.last_recorded.map_or_else(
-        || "before its first record".to_owned(),
-        |s| format!("at sequence {}", s.get()),
-    );
-    let cause = match stopped.reason {
-        StopReason::WriteFailed(kind) => format!("write_failed: {kind:?}"),
-        reason => reason.as_str().to_owned(),
-    };
     (
         stopped_state(stopped, summary.last_synced),
-        Some(format!(
-            "recording stopped {at} ({cause}); later output was not recorded"
-        )),
+        Some(recording_stop_warning(stopped)),
     )
 }
 

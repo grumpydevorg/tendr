@@ -297,8 +297,13 @@ fn orphan_session(home: &Home, session: &str, identity: tendr::model::ids::Proce
 /// The responder tree, started by the test in a console of its own, as a
 /// tendr child is: the child and its child.
 fn own_tree() -> (std::process::Child, Held) {
+    tree_with(&["--child"])
+}
+
+/// [`own_tree`] started with `args` (the responder takes `--child` among them).
+fn tree_with(args: &[&str]) -> (std::process::Child, Held) {
     let mut root = std::process::Command::new(RESPONDER)
-        .arg("--child")
+        .args(args)
         .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -413,4 +418,27 @@ fn a_kill_past_a_stuck_sidecar_stops_the_tree_gracefully() {
         .stderr(predicates::str::contains("has not ended"));
     assert_eq!(child.wait(), 42, "the child stopped on CTRL_BREAK");
     assert_eq!(grandchild.wait(), 42, "its child stopped on CTRL_BREAK");
+}
+
+/// What `start --replace` does to a sidecar that is closing a recording:
+/// `kill_orphan` on the sidecar's own identity. The tree walk skips a
+/// descendant that is another session's sidecar, never the root it starts
+/// from, so a root that looks like a sidecar (`_sidecar` as its first
+/// argument) is stopped, and its tree with it. A recycled PID is refused, as
+/// for any run (`an_orphan_kill_never_stops_a_process_that_reused_the_pid`).
+#[test]
+fn an_orphan_kill_of_a_sidecar_stops_it_and_its_tree() {
+    let (mut root, grandchild) = tree_with(&["_sidecar", "--child"]);
+    let identity = Current::process_identity(root.id()).expect("identity");
+
+    let mut stale = identity;
+    stale.start_time_ns -= 1;
+    let refused = Current::kill_orphan(&stale, true).expect_err("a reused PID is refused");
+    assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(root.try_wait().expect("try_wait"), None, "untouched");
+    assert_eq!(grandchild.exit_code(), None, "its child is untouched");
+
+    Current::kill_orphan(&identity, true).expect("the sidecar and its tree are stopped");
+    assert_eq!(root.wait().expect("wait").code(), Some(1), "terminated");
+    assert_eq!(grandchild.wait(), 1, "its child went with it");
 }

@@ -338,10 +338,12 @@ pub fn read_events(root: &Home, session: &str) -> Vec<serde_json::Value> {
 }
 
 /// The PTY output of a default-namespace session's current run, as its
-/// recording holds it. Read it once the run has ended, so the recording is
+/// recording holds it. Read it once the run has ended: it waits for the
+/// run's recording to be closed ([`wait_recording_final`]), so it is
 /// complete.
 #[allow(dead_code)]
 pub fn recorded_output(root: &Home, session: &str) -> Vec<u8> {
+    wait_recording_final(root, "default", session);
     let session_dir = root
         .path()
         .join(format!(".tendr/sessions/default/{session}"));
@@ -592,7 +594,11 @@ pub fn wait_running_ns(root: &Home, namespace: &str, session: &str) {
     .unwrap_or_else(|e| panic!("waiting for Running state in {namespace}/{session}: {e}"))
 }
 
-/// Wait for meta.json to reach any terminal state on disk.
+/// Wait for meta.json to reach any terminal state on disk, and for its PTY
+/// recording, if it has one, to be closed: what a test that reads the
+/// finished session's meta or recording wants. A run's end is final before
+/// its recording's (the sidecar closes the recording after the terminal
+/// record), so a test of that gap uses [`wait_run_ended`].
 #[allow(dead_code)]
 pub fn wait_terminal(root: &Home, session: &str) -> serde_json::Value {
     wait_terminal_ns(root, "default", session)
@@ -612,6 +618,23 @@ pub fn poll_terminal_ns(
     namespace: &str,
     session: &str,
 ) -> Result<serde_json::Value, WaitTimeout> {
+    poll_ended_ns(root, namespace, session, true)
+}
+
+/// Wait for meta.json to reach any terminal state on disk, whether or not
+/// the sidecar is still closing the run's PTY recording.
+#[allow(dead_code)]
+pub fn wait_run_ended(root: &Home, session: &str) -> serde_json::Value {
+    poll_ended_ns(root, "default", session, false)
+        .unwrap_or_else(|e| panic!("waiting for {session}'s run to end: {e}"))
+}
+
+fn poll_ended_ns(
+    root: &Home,
+    namespace: &str,
+    session: &str,
+    recording_closed: bool,
+) -> Result<serde_json::Value, WaitTimeout> {
     let path = root
         .path()
         .join(format!(".tendr/sessions/{namespace}/{session}/meta.json"));
@@ -621,11 +644,41 @@ pub fn poll_terminal_ns(
             .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok());
         match meta.as_ref().and_then(|m| m["status"].as_str()) {
             Some(status) if status != "Starting" && status != "Running" => {
-                Observation::Ready(meta.unwrap())
+                let meta = meta.unwrap();
+                if recording_closed && meta["pty"]["recording"]["state"] == "Recording" {
+                    Observation::Pending(format!("{session}'s recording is still closing"))
+                } else {
+                    Observation::Ready(meta)
+                }
             }
             other => Observation::Pending(format!("status={}", other.unwrap_or("<unreadable>"))),
         }
     })
+}
+
+/// Wait until the session's PTY recording is not being closed: a run that has
+/// ended and still has its recording `Recording` has a sidecar closing it.
+/// Returns at once for a run that is going, or has no recording.
+#[allow(dead_code)]
+pub fn wait_recording_final(root: &Home, namespace: &str, session: &str) {
+    let path = root
+        .path()
+        .join(format!(".tendr/sessions/{namespace}/{session}/meta.json"));
+    poll_until(HANG, Duration::from_millis(10), || {
+        let meta = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok());
+        let ended = meta
+            .as_ref()
+            .and_then(|m| m["status"].as_str())
+            .is_some_and(|status| status != "Starting" && status != "Running");
+        if ended && meta.is_some_and(|m| m["pty"]["recording"]["state"] == "Recording") {
+            Observation::Pending(format!("{session}'s recording is still closing"))
+        } else {
+            Observation::Ready(())
+        }
+    })
+    .unwrap_or_else(|e| panic!("waiting for {namespace}/{session}'s recording to close: {e}"))
 }
 
 /// Wait until `path` exists, probing every `interval`.

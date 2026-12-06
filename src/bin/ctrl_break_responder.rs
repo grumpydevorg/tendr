@@ -42,7 +42,7 @@ fn main() {
     }
     // With `--child`, start the second responder before anything else, and
     // wait for it to prove its own handler installed.
-    let child_line = std::env::args().nth(1).filter(|a| a == "--child").map(|_| {
+    let child_line = std::env::args().skip(1).find(|a| a == "--child").map(|_| {
         use std::io::BufRead;
         let exe = std::env::current_exe().expect("own path");
         // Not waited for: it runs until its own CTRL_BREAK, as this one does.

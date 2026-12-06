@@ -30,7 +30,8 @@ use crate::session::{self, LockGuard, SessionDir, SessionError};
 /// What reconciliation did to meta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reconciled {
-    /// Meta was already terminal, or a live sidecar holds the lock.
+    /// Meta was already final, or a live sidecar holds the lock (it is
+    /// running the run, or closing the recording of one that has ended).
     Untouched,
     /// Meta healed from the sidecar's own terminal event
     /// (Direct provenance, EventLogTerminal evidence, plus OrphanKilled when
@@ -39,22 +40,36 @@ pub enum Reconciled {
     /// No terminal event found: SidecarLost inferred, and the inferred
     /// `run.sidecar_lost` event appended to the log.
     Inferred,
+    /// The run had ended, but its PTY recording was still `Recording` and
+    /// no sidecar held the session: the sidecar died while closing it, so
+    /// the recording is now `Stopped` with reason `sidecar_lost`. The run's
+    /// terminal record is untouched.
+    RecordingLost,
 }
 
-/// Reconcile a session whose meta is non-terminal while nothing holds its
-/// lock. Writes meta atomically when it changes it; a no-op otherwise.
+/// Reconcile a session whose sidecar is gone. Two cases, by the run's state:
+///
+/// - A run that is not terminal while nothing holds the lock: heal or infer
+///   its end.
+/// - A run that has ended but whose PTY recording is still `Recording` while
+///   nothing holds the lock: the sidecar closes the recording after the
+///   terminal record, holding the lock, and writes its end before releasing
+///   it, so it died mid-close. The recording is stopped as `sidecar_lost`,
+///   in `meta.json` only: the run's terminal event is its last.
+///
+/// Writes meta atomically when it changes it; a no-op otherwise.
 ///
 /// The session lock is held for the whole reconciliation and `meta` is
-/// re-read under it, so a sidecar that wrote its terminal record and released
-/// the lock after the caller read `meta` always wins: its record is returned
-/// in `meta`, untouched.
+/// re-read under it, so a sidecar that wrote its record and released the lock
+/// after the caller read `meta` always wins: its record is returned in
+/// `meta`, untouched.
 ///
 /// # Errors
 /// Returns lock, meta-read, meta-write, or transition errors. Event-log reads
 /// and the inferred-event append are best-effort — they never fail
 /// reconciliation.
 pub fn reconcile_sidecar_gone(session: &SessionDir, meta: &mut Meta) -> anyhow::Result<Reconciled> {
-    if meta.status().is_terminal() {
+    if meta.status().is_terminal() && !meta.recording_open() {
         return Ok(Reconciled::Untouched);
     }
     let _lock = match LockGuard::try_acquire(session) {
@@ -64,6 +79,10 @@ pub fn reconcile_sidecar_gone(session: &SessionDir, meta: &mut Meta) -> anyhow::
     };
     *meta = session::read_meta(session)?;
     if meta.status().is_terminal() {
+        if meta.stop_live_recording(RecordingStopReason::SidecarLost) {
+            session::write_meta_atomic(session, meta)?;
+            return Ok(Reconciled::RecordingLost);
+        }
         return Ok(Reconciled::Untouched);
     }
 
@@ -76,12 +95,12 @@ pub fn reconcile_sidecar_gone(session: &SessionDir, meta: &mut Meta) -> anyhow::
                 .is_ok()
             {
                 stop_healed_orphan(meta)?;
-                // The recorder finished before the terminal event; the
-                // sidecar died before writing the recording's end to
-                // meta.json. The healed path appends no events: a
+                // The sidecar died before it wrote the run's terminal meta,
+                // so it had not closed the recording: it is lost with the
+                // sidecar. The healed path appends no events: a
                 // `recording.stopped` now would follow the run's terminal
                 // event, so meta alone records it.
-                meta.stop_live_recording(RecordingStopReason::EndUnrecorded);
+                meta.stop_live_recording(RecordingStopReason::SidecarLost);
                 session::write_meta_atomic(session, meta)?;
                 return Ok(Reconciled::Healed);
             }
@@ -314,6 +333,73 @@ fn append_cli_event(
 fn namespace_of(session: &SessionDir) -> Option<Namespace> {
     let name = session.path().parent()?.file_name()?.to_str()?;
     Namespace::new(name).ok()
+}
+
+/// How long a reader that needs a terminal run's PTY recording final waits
+/// for the sidecar closing it: the recorder's close cap, and a margin for the
+/// sidecar to write the recording's end after it.
+pub const CLOSE_WAIT: std::time::Duration =
+    crate::recorder::DEFAULT_CLOSE_CAP.saturating_add(std::time::Duration::from_secs(5));
+
+/// [`CLOSE_WAIT`]. Debug builds accept `TENDR_TEST_CLOSE_WAIT_MS` so a test
+/// can show the wait ending without waiting the cap.
+#[must_use]
+pub fn close_wait() -> std::time::Duration {
+    crate::test_timer::or_env("TENDR_TEST_CLOSE_WAIT_MS", CLOSE_WAIT)
+}
+
+/// What a reader that waits for a recording's close says on stderr.
+pub const CLOSING_NOTICE: &str =
+    "tendr: waiting for the run's sidecar to finish closing its recording";
+
+/// Wait while `meta` is a run that has ended with a recording whose sidecar
+/// still holds the session, closing it: the sidecar writes the recording's end
+/// before it releases the lock. A sidecar that died mid-close leaves no one
+/// to finish it: the recording is settled as `sidecar_lost`
+/// ([`reconcile_sidecar_gone`]) and the wait ends. `on_wait` is called once,
+/// before the first sleep. `meta` is refreshed as the wait goes on, but only
+/// with its own run: a session replaced meanwhile ends the wait with `meta`
+/// as the caller had it.
+///
+/// Returns whether the close ended, or the session was gone, before `within`.
+///
+/// # Errors
+/// Those of [`reconcile_sidecar_gone`].
+pub fn await_recording_close(
+    session: &SessionDir,
+    meta: &mut Meta,
+    within: std::time::Duration,
+    on_wait: impl FnOnce(),
+) -> anyhow::Result<bool> {
+    let deadline = std::time::Instant::now() + within;
+    let mut on_wait = Some(on_wait);
+    let run_id = meta.run_id();
+    let mut current = meta.clone();
+    let closed = loop {
+        if !(current.status().is_terminal() && current.has_recording()) {
+            break true;
+        }
+        reconcile_sidecar_gone(session, &mut current)?;
+        if current.run_id() != run_id {
+            return Ok(true); // replaced: not this run's close any more
+        }
+        if !session::is_locked(session)? {
+            break true;
+        }
+        if let Some(announce) = on_wait.take() {
+            announce();
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        match session::read_meta(session) {
+            Ok(fresh) if fresh.run_id() == run_id => current = fresh,
+            _ => return Ok(true), // the session is gone, or replaced
+        }
+    };
+    *meta = current;
+    Ok(closed)
 }
 
 #[cfg(test)]
@@ -556,5 +642,145 @@ mod tests {
         let data =
             serde_json::json!({"status": "Exited", "reason": "SidecarFailed", "step": "nope"});
         assert!(healed_terminal_of(&data).is_none());
+    }
+}
+
+#[cfg(test)]
+mod recording_close_tests {
+    use super::*;
+    use crate::model::ids::{Generation, RunId, SessionName};
+    use crate::model::pty::{PtyMeta, PtyRecording, RecordingState};
+    use crate::model::spec::LaunchSpec;
+
+    /// A session whose run has ended (`ExitedOk`), its PTY recording in `state`.
+    fn ended_session(root: &tempfile::TempDir, state: RecordingState) -> SessionDir {
+        let session = session::create(
+            &session::SessionRoot::new(root.path().to_path_buf()),
+            &Namespace::new("default").unwrap(),
+            &SessionName::new("t").unwrap(),
+        )
+        .unwrap();
+        let me = Current::self_identity().unwrap();
+        let mut meta = Meta::new_starting(
+            SessionName::new("t").unwrap(),
+            RunId::new(),
+            Generation::first(),
+            LaunchSpec::new(vec!["true".to_owned()]).unwrap(),
+            me,
+            EpochTimestamp::from_secs(0),
+        );
+        meta.transition_running(me).unwrap();
+        meta.set_pty(PtyMeta::new());
+        meta.set_pty_recording(PtyRecording {
+            dir: "recording/r".to_owned(),
+            input_recorded: false,
+            state,
+            deleted_at: None,
+        });
+        meta.transition_exited(ExitReason::ExitedOk, EpochTimestamp::from_secs(1))
+            .unwrap();
+        session::write_meta_atomic(&session, &meta).unwrap();
+        session
+    }
+
+    fn recording_state(session: &SessionDir) -> RecordingState {
+        session::read_meta(session)
+            .unwrap()
+            .pty()
+            .and_then(|pty| pty.recording.as_ref())
+            .map(|recording| recording.state.clone())
+            .unwrap()
+    }
+
+    /// The sidecar closes the recording holding the session lock, after the
+    /// run's terminal record. One that died then leaves the run final and the
+    /// recording `Recording` with nobody to close it: the first reader stops
+    /// it as `sidecar_lost`, and the run's record is not touched.
+    #[test]
+    fn a_recording_its_sidecar_died_closing_is_stopped_as_lost() {
+        let root = tempfile::TempDir::new().unwrap();
+        let session = ended_session(&root, RecordingState::Recording);
+        let mut meta = session::read_meta(&session).unwrap();
+        let run = meta.status().clone();
+
+        assert_eq!(
+            reconcile_sidecar_gone(&session, &mut meta).unwrap(),
+            Reconciled::RecordingLost
+        );
+        assert_eq!(*meta.status(), run, "the run's end is untouched");
+        let stopped = RecordingState::Stopped {
+            last_recorded_sequence: None,
+            last_synced_sequence: None,
+            reason: RecordingStopReason::SidecarLost,
+        };
+        assert_eq!(recording_state(&session), stopped, "persisted");
+        assert_eq!(
+            reconcile_sidecar_gone(&session, &mut meta).unwrap(),
+            Reconciled::Untouched,
+            "the first reader decides"
+        );
+    }
+
+    /// A held lock means a sidecar is closing the recording: not lost, so not
+    /// stopped.
+    #[test]
+    fn a_recording_its_sidecar_is_closing_is_left_alone() {
+        let root = tempfile::TempDir::new().unwrap();
+        let session = ended_session(&root, RecordingState::Recording);
+        let _sidecar = LockGuard::try_acquire(&session).unwrap();
+        let mut meta = session::read_meta(&session).unwrap();
+
+        assert_eq!(
+            reconcile_sidecar_gone(&session, &mut meta).unwrap(),
+            Reconciled::Untouched
+        );
+        assert_eq!(recording_state(&session), RecordingState::Recording);
+    }
+
+    /// A close that finished before the reader looked is the sidecar's
+    /// word, not the reader's.
+    #[test]
+    fn a_closed_recording_is_left_as_its_sidecar_wrote_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let complete = RecordingState::Complete {
+            last_recorded_sequence: Some(4),
+            last_synced_sequence: Some(4),
+        };
+        let session = ended_session(&root, complete.clone());
+        let mut meta = session::read_meta(&session).unwrap();
+
+        assert_eq!(
+            reconcile_sidecar_gone(&session, &mut meta).unwrap(),
+            Reconciled::Untouched
+        );
+        assert_eq!(recording_state(&session), complete);
+    }
+
+    /// A reader that saw `Recording` but took the lock after the sidecar
+    /// finished the close sees the finished state, not its stale read.
+    #[test]
+    fn a_stale_read_of_an_open_recording_yields_to_the_finished_close() {
+        let root = tempfile::TempDir::new().unwrap();
+        let session = ended_session(&root, RecordingState::Recording);
+        let mut stale = session::read_meta(&session).unwrap();
+        let complete = RecordingState::Complete {
+            last_recorded_sequence: Some(9),
+            last_synced_sequence: Some(9),
+        };
+        let mut finished = stale.clone();
+        finished.set_pty_recording(PtyRecording {
+            dir: "recording/r".to_owned(),
+            input_recorded: false,
+            state: complete.clone(),
+            deleted_at: None,
+        });
+        session::write_meta_atomic(&session, &finished).unwrap();
+
+        assert_eq!(
+            reconcile_sidecar_gone(&session, &mut stale).unwrap(),
+            Reconciled::Untouched
+        );
+        assert!(!stale.recording_open(), "the caller's meta is refreshed");
+        assert_eq!(recording_state(&session), complete);
     }
 }
