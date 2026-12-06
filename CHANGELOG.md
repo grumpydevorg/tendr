@@ -11,6 +11,12 @@
   Ctrl-C reaches it as a console Ctrl-C, and a stop closes its console
   first. The run is recorded as on Unix, and `tendr export` writes it as
   asciicast. Over `--host` this needs a remote `tendr` newer than 0.8.0.
+- **Optional native Herdr Tendr panel** in `examples/herdr-tendr`: lists
+  running and retained sessions across local and configured, connected
+  non-temporary Herdr machines. Includes Running/Recent/Failed filters,
+  command and outcome details, the latest 100 output lines, five-second
+  refresh, and explicit unavailable/stale states. The panel never starts
+  or stops jobs and needs no additional service or database.
 
 ### Changed
 
@@ -47,6 +53,7 @@
 - A lost startup readiness reply no longer deletes an already-published run
   after its child exits. Metadata and output history survive even when the
   sidecar has already retired the child breadcrumb.
+||||||| base
 
 ## v0.8.0 — explicit standalone launches
 

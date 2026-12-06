@@ -59,6 +59,37 @@ detached tendr run. Do not assume it survives the terminal. See the
 and [design decision](docs/design.md#harness-herdr-core-and-tendr-have-separate-owners).
 Tendr remains usable without hc or a harness, including its generic PTY lane.
 
+### Tendr panel in Herdr app
+
+The optional mod in [`examples/herdr-tendr`](examples/herdr-tendr) shows local
+sessions and sessions on every configured, connected Herdr machine, including
+machines with no open spaces. It is a read-only view: Running, Recent and Failed
+filters, launch command, start time, duration, outcome and the latest 100 output
+lines. It refreshes every five seconds; Refresh checks immediately. Select rows
+with the mouse or Up/Down.
+
+From this checkout, install it into Herdr's app home and open a tab:
+
+```bash
+app_home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+mkdir -p "$app_home/mods/tendr"
+cp examples/herdr-tendr/{main.js,data.js,mod.json} "$app_home/mods/tendr/"
+herdr-app check "$app_home/mods/tendr"
+herdr-app do tab.new '{"name":"Tendr","mod":"tendr"}'
+```
+
+The mod needs `hc` and `tendr` on the app's executable path, and `tendr` on
+each remote core's executable path. It uses existing core connections, does
+not connect offline machines, and excludes temporary machines. Missing Tendr,
+disconnections and read failures are explicit; previous data is marked stale.
+Closing its tab does not stop jobs. Recent includes only retained sessions
+and their current run: `prune` and `--replace` remove the old history. Failed
+also includes killed, timed-out and lost-sidecar outcomes.
+
+Copy the three files again to update; Herdr watches the installed copies.
+No daemon, database or DuckDB is required. The mod uses Herdr's native GPUI
+API, verified with Herdr app 0.1.13.
+
 ## Install
 
 ```bash
