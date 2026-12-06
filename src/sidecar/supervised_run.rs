@@ -521,9 +521,10 @@ impl RunCore {
     /// recording that
     /// stops during the close is reported there only: the run's terminal
     /// event is its last, so no `recording.stopped` event follows it.
-    fn close_recording(&mut self) {
+    /// Returns whether that write landed.
+    fn close_recording(&mut self) -> bool {
         let Some(run) = self.recording.take() else {
-            return;
+            return false;
         };
         let input_recorded = run.input_recorded;
         let (state, warning) = finished_recording(run.thread.finish());
@@ -539,11 +540,12 @@ impl RunCore {
         let written = test_fault("recording_meta")
             .map_err(|e| e.to_string())
             .and_then(|()| self.write_meta().map_err(|e| e.to_string()));
-        if let Err(e) = written {
+        if let Err(e) = &written {
             // `meta.json` keeps `Recording`, which a reader finding no
             // sidecar reads as `sidecar_lost`.
             eprintln!("tendr sidecar: the recording's end was not written to meta: {e}");
         }
+        written.is_ok()
     }
 
     fn supervise(&mut self) -> Result<ExitReason, SidecarFailure> {
@@ -745,12 +747,16 @@ impl RunCore {
         // the run ended and the recording closing until the lock is released.
         // The close's end is written even after a terminal write that failed.
         test_abort_point("before_recording_close");
-        self.close_recording();
+        let carried = self.close_recording();
 
         // Release the lock: the session is available for --replace.
         test_unlock_gate();
         self.lock.take();
         run_on_exit_hooks(&self.meta, &dir, &mut self.lifecycle);
+        // A close's write that landed carried the terminal record too.
+        if carried {
+            return Ok(());
+        }
         recorded.map_err(|e| anyhow::anyhow!("terminal meta not written: {e}"))
     }
 
@@ -855,7 +861,7 @@ impl RunCore {
         }
 
         // The run is final; the recording's close follows it, under the lock.
-        self.close_recording();
+        let _ = self.close_recording();
 
         test_unlock_gate();
         self.lock.take();

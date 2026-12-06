@@ -50,7 +50,7 @@ fn foreground_wait(session: &session::SessionDir) -> anyhow::Result<()> {
         session,
         &mut meta,
         tendr::reconcile::close_wait(),
-        || {},
+        || eprintln!("{}", tendr::reconcile::CLOSING_NOTICE),
     );
 
     // Propagate exit code.

@@ -72,8 +72,7 @@ fn await_close(path: &Path) -> anyhow::Result<()> {
     }
 
     let within = tendr::reconcile::close_wait();
-    let announce =
-        || eprintln!("tendr: waiting for the run's sidecar to finish closing its recording");
+    let announce = || eprintln!("{}", tendr::reconcile::CLOSING_NOTICE);
     match tendr::reconcile::await_recording_close(&session, &mut meta, within, announce) {
         Ok(true) => Ok(()),
         Ok(false) => anyhow::bail!(
@@ -82,10 +81,14 @@ fn await_close(path: &Path) -> anyhow::Result<()> {
             within.as_secs_f32().round()
         ),
         Err(e) => {
-            eprintln!(
-                "tendr: could not settle the recording's state in meta.json ({e}); \
-                 exporting what is on disk"
-            );
+            // What is on disk is exported either way; the warning is for a
+            // recording that this left `Recording` in `meta.json`.
+            if meta.recording_open() {
+                eprintln!(
+                    "tendr: could not settle the recording's state in meta.json ({e}); \
+                     exporting what is on disk"
+                );
+            }
             Ok(())
         }
     }

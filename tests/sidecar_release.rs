@@ -223,9 +223,9 @@ fn kill_returns_only_after_the_sidecar_releases_the_session() {
     assert!(!locked(&root, "rel-kill"));
 }
 
-/// #91 holds for a PTY run too, whose sidecar also closes its recording
-/// before it releases the session: `wait` returns only once the session is
-/// free, so a `prune` straight after it finds it so.
+/// #91 holds for a PTY run too, whose sidecar holds the session through the
+/// close of its recording, held open here: `wait` returns only once the
+/// session is free, so a `prune` straight after it finds it so.
 #[cfg(unix)]
 #[test]
 fn a_pty_session_is_free_for_prune_straight_after_wait() {
@@ -234,13 +234,14 @@ fn a_pty_session_is_free_for_prune_straight_after_wait() {
     let gate = root.path().join("gate");
     let _open = harness::OpenGate(gate.clone());
     tendr(&root)
-        .env("TENDR_TEST_UNLOCK_GATE", &gate)
+        .env("TENDR_TEST_RECORDING_SYNC_GATE", &gate)
+        .env("TENDR_TEST_RECORDING_CLOSE_TIMEOUT_MS", FOREVER_MS)
         .env("TENDR_TEST_GATE_BOUND_MS", FOREVER_MS)
-        .args(["start", "rel-pty", "--pty", "--", "true"])
+        .args(["start", "rel-pty", "--pty", "--", "sh", "-c", "echo hi"])
         .assert()
         .success();
-    wait_terminal(&root, "rel-pty");
-    assert!(locked(&root, "rel-pty"), "setup: the gate holds the lock");
+    harness::wait_run_ended(&root, "rel-pty");
+    assert!(locked(&root, "rel-pty"), "setup: the close holds the lock");
 
     let mut waiter = spawn_tendr(&root, &["wait", "rel-pty"]);
     assert_still_waiting(&mut waiter, "wait");

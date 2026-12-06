@@ -273,7 +273,7 @@ What a failed post-spawn step does:
 | stdin transport (`stdin_transport`) | end the run | A `--stdin` run whose input can never arrive is a failed run. |
 | publishing `Running` (`running_meta`) | end the run | `Running` must be observable. |
 | observing the exit (`child_wait`) | end the run | An exit that cannot be observed cannot be classified. |
-| terminal meta after a normal exit | not a kill: save a copy to lost+found, still run hooks | The durable terminal event lets reconciliation heal meta. |
+| terminal meta after a normal exit | not a kill: save a copy to lost+found, still run hooks. A PTY run's recording close then writes meta again, whole, which carries the terminal record if that write lands | The durable terminal event lets reconciliation heal meta. |
 
 A `SidecarFailed` run shows up in these places:
 

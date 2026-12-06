@@ -871,7 +871,8 @@ out of `meta.json`).
   before the lock is released. Until then `meta.json` shows the run ended
   and `pty.recording.state: Recording`; with the lock held, that means the
   recording is closing ([03-run-lifecycle.md](03-run-lifecycle.md#the-run-and-its-recording)).
-  `kill`, `wait`, `run` and the viewers do not wait for it; `export` does.
+  `kill`, `wait` and the viewers do not wait for it (beyond the release
+  grace); `export` and foreground `run` do.
   A recording that stops in the close (storage stalled), or after the effects
   flush and before the terminal event, has no event, as its stop would
   follow or race the terminal event: `meta.json` has it, with the warning.

@@ -348,12 +348,18 @@ pub fn close_wait() -> std::time::Duration {
     crate::test_timer::or_env("TENDR_TEST_CLOSE_WAIT_MS", CLOSE_WAIT)
 }
 
+/// What a reader that waits for a recording's close says on stderr.
+pub const CLOSING_NOTICE: &str =
+    "tendr: waiting for the run's sidecar to finish closing its recording";
+
 /// Wait while `meta` is a run that has ended with a recording whose sidecar
 /// still holds the session, closing it: the sidecar writes the recording's end
 /// before it releases the lock. A sidecar that died mid-close leaves no one
 /// to finish it: the recording is settled as `sidecar_lost`
 /// ([`reconcile_sidecar_gone`]) and the wait ends. `on_wait` is called once,
-/// before the first sleep. `meta` is refreshed as the wait goes on.
+/// before the first sleep. `meta` is refreshed as the wait goes on, but only
+/// with its own run: a session replaced meanwhile ends the wait with `meta`
+/// as the caller had it.
 ///
 /// Returns whether the close ended, or the session was gone, before `within`.
 ///
@@ -367,24 +373,33 @@ pub fn await_recording_close(
 ) -> anyhow::Result<bool> {
     let deadline = std::time::Instant::now() + within;
     let mut on_wait = Some(on_wait);
-    while meta.status().is_terminal() && meta.has_recording() {
-        reconcile_sidecar_gone(session, meta)?;
+    let run_id = meta.run_id();
+    let mut current = meta.clone();
+    let closed = loop {
+        if !(current.status().is_terminal() && current.has_recording()) {
+            break true;
+        }
+        reconcile_sidecar_gone(session, &mut current)?;
+        if current.run_id() != run_id {
+            return Ok(true); // replaced: not this run's close any more
+        }
         if !session::is_locked(session)? {
-            return Ok(true);
+            break true;
         }
         if let Some(announce) = on_wait.take() {
             announce();
         }
         if std::time::Instant::now() >= deadline {
-            return Ok(false);
+            break false;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
         match session::read_meta(session) {
-            Ok(fresh) => *meta = fresh,
-            Err(_) => return Ok(true), // the session is gone
+            Ok(fresh) if fresh.run_id() == run_id => current = fresh,
+            _ => return Ok(true), // the session is gone, or replaced
         }
-    }
-    Ok(true)
+    };
+    *meta = current;
+    Ok(closed)
 }
 
 #[cfg(test)]

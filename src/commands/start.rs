@@ -266,22 +266,25 @@ fn handle_replace(
             let mut sidecar_stopped = false;
             loop {
                 if let Ok(m) = session::read_meta(&existing) {
-                    if m.status().is_terminal() {
-                        if !session::is_locked(&existing).unwrap_or(true) {
-                            break; // Terminal + unlocked = safe to remove
+                    let terminal = m.status().is_terminal();
+                    let step = replace_step(
+                        terminal,
+                        terminal && session::is_locked(&existing).unwrap_or(true),
+                        m.has_recording(),
+                        &mut closing_since,
+                        std::time::Instant::now(),
+                        session::release_grace(),
+                        sidecar_stopped,
+                        || session::is_locked(&existing).unwrap_or(false),
+                    );
+                    match step {
+                        ReplaceStep::Remove => break, // Terminal + unlocked: safe to remove
+                        ReplaceStep::StopSidecar => {
+                            // A sidecar already gone or recycled needs no stop.
+                            let _ = Current::kill_orphan(m.sidecar(), true);
+                            sidecar_stopped = true;
                         }
-                        if m.has_recording() && !sidecar_stopped {
-                            let since = *closing_since.get_or_insert_with(std::time::Instant::now);
-                            // Probed again just before the stop: a sidecar that
-                            // has released since is running its hooks.
-                            if since.elapsed() >= session::release_grace()
-                                && session::is_locked(&existing).unwrap_or(false)
-                            {
-                                // A sidecar already gone or recycled needs no stop.
-                                let _ = Current::kill_orphan(m.sidecar(), true);
-                                sidecar_stopped = true;
-                            }
-                        }
+                        ReplaceStep::Wait => {}
                     }
                 }
                 if std::time::Instant::now() >= deadline {
@@ -298,6 +301,53 @@ fn handle_replace(
         }
     }
     Ok(None)
+}
+
+/// What `start --replace` does next about the old session.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplaceStep {
+    /// The run ended and nothing holds the session: remove it.
+    Remove,
+    /// Check again shortly.
+    Wait,
+    /// A sidecar has held an ended run's session, with a recording, for the
+    /// release grace: it is closing the recording. Stop it.
+    StopSidecar,
+}
+
+/// The decision of [`handle_replace`]'s wait, from what it just saw, apart
+/// from how it sees it, so it holds on every platform.
+///
+/// `closing_since` is when the session was first seen held by a sidecar after
+/// the run ended, with a recording; it is set here. A sidecar is stopped only
+/// once, and only if `still_locked`, a probe made just before the stop, shows
+/// it has not released the session since: one that has is running its hooks.
+#[allow(clippy::too_many_arguments)] // one decision's inputs
+fn replace_step(
+    terminal: bool,
+    locked: bool,
+    has_recording: bool,
+    closing_since: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    grace: std::time::Duration,
+    already_stopped: bool,
+    still_locked: impl FnOnce() -> bool,
+) -> ReplaceStep {
+    if !terminal {
+        return ReplaceStep::Wait;
+    }
+    if !locked {
+        return ReplaceStep::Remove;
+    }
+    if !has_recording || already_stopped {
+        return ReplaceStep::Wait;
+    }
+    let since = *closing_since.get_or_insert(now);
+    if now.saturating_duration_since(since) >= grace && still_locked() {
+        ReplaceStep::StopSidecar
+    } else {
+        ReplaceStep::Wait
+    }
 }
 
 /// How long `start --replace` waits for the old sidecar to record its end
@@ -508,6 +558,130 @@ mod tests {
         assert_eq!(
             std::fs::read(dir.path().join("output.log")).unwrap(),
             b"finished\n"
+        );
+    }
+
+    const GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// `replace_step` for a session seen at `now`; `still_locked` is the
+    /// re-probe's answer, and whether it was asked comes back with the step.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        (terminal, locked, has_recording): (bool, bool, bool),
+        closing_since: &mut Option<std::time::Instant>,
+        now: std::time::Instant,
+        already_stopped: bool,
+        still_locked: bool,
+    ) -> (ReplaceStep, bool) {
+        let probed = std::cell::Cell::new(false);
+        let step = replace_step(
+            terminal,
+            locked,
+            has_recording,
+            closing_since,
+            now,
+            GRACE,
+            already_stopped,
+            || {
+                probed.set(true);
+                still_locked
+            },
+        );
+        (step, probed.get())
+    }
+
+    #[test]
+    fn a_run_that_has_not_ended_is_waited_for() {
+        let now = std::time::Instant::now();
+        let mut since = None;
+        assert_eq!(
+            step((false, true, true), &mut since, now, false, true),
+            (ReplaceStep::Wait, false)
+        );
+        assert_eq!(since, None, "no close is under way");
+    }
+
+    #[test]
+    fn an_ended_run_nobody_holds_is_removed_whatever_its_recording() {
+        let now = std::time::Instant::now();
+        for has_recording in [false, true] {
+            let mut since = None;
+            assert_eq!(
+                step((true, false, has_recording), &mut since, now, false, true),
+                (ReplaceStep::Remove, false)
+            );
+        }
+    }
+
+    #[test]
+    fn an_ended_run_held_without_a_recording_is_waited_for_however_long() {
+        let now = std::time::Instant::now();
+        let mut since = None;
+        assert_eq!(
+            step(
+                (true, true, false),
+                &mut since,
+                now + GRACE * 100,
+                false,
+                true
+            ),
+            (ReplaceStep::Wait, false),
+            "a pipe run's sidecar is never stopped"
+        );
+    }
+
+    #[test]
+    fn a_close_is_given_the_grace_before_its_sidecar_is_stopped() {
+        let start = std::time::Instant::now();
+        let mut since = None;
+        assert_eq!(
+            step((true, true, true), &mut since, start, false, true),
+            (ReplaceStep::Wait, false)
+        );
+        assert_eq!(since, Some(start), "the close is first seen now");
+        let almost = start + GRACE - std::time::Duration::from_millis(1);
+        assert_eq!(
+            step((true, true, true), &mut since, almost, false, true),
+            (ReplaceStep::Wait, false)
+        );
+        assert_eq!(since, Some(start), "the first sight is kept");
+        assert_eq!(
+            step((true, true, true), &mut since, start + GRACE, false, true),
+            (ReplaceStep::StopSidecar, true),
+            "stopped after the grace, once the lock is probed again"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_that_released_since_the_grace_ran_out_is_not_stopped() {
+        let start = std::time::Instant::now();
+        let mut since = Some(start);
+        assert_eq!(
+            step(
+                (true, true, true),
+                &mut since,
+                start + GRACE * 2,
+                false,
+                false
+            ),
+            (ReplaceStep::Wait, true),
+            "the probe found it released: it is running its hooks"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_already_stopped_is_not_stopped_again() {
+        let start = std::time::Instant::now();
+        let mut since = Some(start);
+        assert_eq!(
+            step(
+                (true, true, true),
+                &mut since,
+                start + GRACE * 2,
+                true,
+                true
+            ),
+            (ReplaceStep::Wait, false)
         );
     }
 }

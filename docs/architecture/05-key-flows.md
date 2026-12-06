@@ -263,7 +263,8 @@ Notes:
   ([03-run-lifecycle.md](03-run-lifecycle.md#the-run-and-its-recording)).
   The printed meta then has `pty.recording.state: Recording`, and the
   session stays locked until the close ends; neither is waited for or
-  warned about. `wait` and `run` likewise return at the terminal record.
+  warned about. `wait` likewise returns at the terminal record. Foreground `run` waits
+  for the close, as `export` does, saying so on stderr.
 - `start --replace` waits up to 10 s for the old sidecar to record its end
   and release the session, but not for a recording close: once it has seen the old sidecar hold the session for 2 s with the run ended
   and a recording entry, `--replace` stops it and removes the session. The

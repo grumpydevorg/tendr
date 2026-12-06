@@ -494,3 +494,67 @@ fn a_recording_end_that_cannot_be_written_is_stopped_by_the_next_reader() {
     assert!(out.status.success());
     assert_stopped_as_lost(&root, "f1");
 }
+
+/// Foreground `run` waits for the close of a PTY run's recording, as its
+/// sidecar may live only as long as the caller: it says so, then exits 0
+/// once the recording is `Complete`.
+#[test]
+fn foreground_run_waits_for_the_close_then_exits_0() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    let gate = root.path().join("sync-gate");
+    let _open = OpenGate(gate.clone());
+
+    let mut run = Command::new(assert_cmd::cargo::cargo_bin("tendr"))
+        .env("HOME", root.path())
+        .env("TENDR_TEST_RECORDING_SYNC_GATE", &gate)
+        .env(
+            "TENDR_TEST_RECORDING_CLOSE_TIMEOUT_MS",
+            (3 * HANG).as_millis().to_string(),
+        )
+        .env(
+            "TENDR_TEST_GATE_BOUND_MS",
+            (4 * HANG).as_millis().to_string(),
+        )
+        .args(["run", "fr1", "--pty", "--", "sh", "-c", "echo hi"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = std::io::BufReader::new(run.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("waiting for the run's sidecar") {
+        line.clear();
+        let n = std::io::BufRead::read_line(&mut stderr, &mut line).unwrap();
+        assert!(n > 0, "run ended without waiting for the close");
+    }
+    assert!(
+        run.try_wait().unwrap().is_none(),
+        "run returned while the recording was still closing"
+    );
+
+    std::fs::write(&gate, b"").unwrap();
+    assert!(run.wait().unwrap().success());
+    assert_eq!(recording_state(&read_meta_json(&root, "fr1")), "Complete");
+}
+
+/// A PTY run whose terminal meta write fails still ends with the terminal
+/// record: the close's write carries it, so nothing has to heal it from the
+/// event log.
+#[test]
+fn a_terminal_write_that_fails_is_carried_by_the_closes_write() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let root = Home::new();
+    tendr(&root)
+        .env("TENDR_TEST_FAIL", "terminal_meta")
+        .args(["start", "t1", "--pty", "--", "sh", "-c", "echo hi"])
+        .assert()
+        .success();
+    let meta = harness::wait_terminal(&root, "t1");
+    assert_eq!(meta["status"], "Exited", "{meta}");
+    assert_eq!(recording_state(&meta), "Complete", "{meta}");
+    assert_eq!(
+        meta["transition_provenance"]["evidence"][0], "sidecar_write",
+        "written by the sidecar, not healed from the event log: {meta}"
+    );
+}
