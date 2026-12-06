@@ -37,8 +37,17 @@ struct RingState {
     /// Whether appended output is kept; set by the first cursor.
     retaining: bool,
     /// Set once the run's output has all been appended: a cursor at the
-    /// head has nothing more to wait for.
-    finished: bool,
+    /// head has nothing more to wait for, and how its sender then ends.
+    finished: Option<Finish>,
+}
+
+/// How a finished ring ends a cursor that has had all its output.
+#[derive(Clone, Copy)]
+enum Finish {
+    /// With the run's end notice: [`Next::Ended`].
+    Notice,
+    /// Without one: [`Next::Cut`].
+    Cut,
 }
 
 impl RingState {
@@ -84,6 +93,10 @@ pub(super) enum Next {
     /// The cursor is at the head of a finished ring, this final offset: it
     /// has had all the run's output.
     Ended(u64),
+    /// The cursor is at the head of a ring finished without an end notice:
+    /// it has had all the output, and its viewer is cut off, not told the
+    /// run ended.
+    Cut,
 }
 
 impl Default for OutputRing {
@@ -115,7 +128,7 @@ impl OutputRing {
                 capacity,
                 head: 0,
                 retaining: false,
-                finished: false,
+                finished: None,
             }),
             ready: Condvar::new(),
         }
@@ -170,8 +183,9 @@ impl OutputRing {
     }
 
     /// Wait for output at `cursor`, then take up to `max` bytes of it and
-    /// move the cursor past them; [`Next::Ended`] once it has had all of a
-    /// finished ring's output.
+    /// move the cursor past them; [`Next::Ended`], or [`Next::Cut`] if the
+    /// ring was finished without a notice, once it has had all of a finished
+    /// ring's output.
     pub(super) fn next(&self, cursor: &Cursor, max: usize) -> Next {
         let mut state = lock(&self.state);
         loop {
@@ -203,8 +217,10 @@ impl OutputRing {
                     bytes: out,
                 };
             }
-            if state.finished {
-                return Next::Ended(at);
+            match state.finished {
+                Some(Finish::Notice) => return Next::Ended(at),
+                Some(Finish::Cut) => return Next::Cut,
+                None => {}
             }
             state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
         }
@@ -220,39 +236,13 @@ impl OutputRing {
     }
 
     /// The run's output has all been appended: wake every sender waiting at
-    /// the head, which then ends ([`Next::Ended`]).
-    pub(super) fn finish(&self) {
-        lock(&self.state).finished = true;
+    /// the head, which then ends. A cursor behind the head still gets the
+    /// rest of the output first. With `notice` each ends with
+    /// [`Next::Ended`], the run's end notice; without, with [`Next::Cut`],
+    /// and no viewer is told the output ended.
+    pub(super) fn finish(&self, notice: bool) {
+        lock(&self.state).finished = Some(if notice { Finish::Notice } else { Finish::Cut });
         self.ready.notify_all();
-    }
-
-    /// Wait until every one of `cursors` has taken all the ring holds, or is
-    /// closed, or `until`; whether they all had. The ring is not finished: no
-    /// viewer is told the output ended.
-    pub(super) fn wait_drained(
-        &self,
-        cursors: &[std::sync::Arc<Cursor>],
-        until: std::time::Instant,
-    ) -> bool {
-        let mut state = lock(&self.state);
-        loop {
-            let head = state.span().head;
-            if cursors
-                .iter()
-                .all(|c| c.closed.load(Ordering::SeqCst) || c.next.load(Ordering::SeqCst) >= head)
-            {
-                return true;
-            }
-            let Some(left) = until.checked_duration_since(std::time::Instant::now()) else {
-                return false;
-            };
-            // Taking bytes does not wake this wait, so look again soon.
-            state = self
-                .ready
-                .wait_timeout(state, left.min(std::time::Duration::from_millis(5)))
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
     }
 
     /// Wait until every one of `cursors` is closed, or `until`; whether
@@ -395,7 +385,7 @@ mod tests {
         // Lets the reader start waiting first; if load delays it, it finds
         // the ring already finished, which ends it the same way.
         std::thread::sleep(Duration::from_millis(50));
-        ring.finish();
+        ring.finish(true);
         assert_eq!(reader.join().unwrap(), Next::Ended(4));
         assert_eq!(drain(&ring, &behind, 2), b"last");
         assert_eq!(ring.next(&behind, 64), Next::Ended(4));
@@ -419,6 +409,30 @@ mod tests {
         let later = std::time::Instant::now() + crate::test_support::HANG;
         assert!(ring.wait_closed(&[behind, waiting], later));
         closer.join().unwrap();
+    }
+
+    /// A ring finished without a notice still gives a cursor behind the head
+    /// the rest of the output, then cuts it: never an end of the output.
+    /// A sender waiting at the head is woken to be cut.
+    #[test]
+    fn a_ring_finished_without_a_notice_cuts_each_cursor_after_its_bytes() {
+        let ring = Arc::new(OutputRing::with_capacity(16));
+        let behind = ring.cursor_at(0).unwrap();
+        ring.append(b"last");
+        let waiting = ring.cursor_at(4).unwrap();
+        let reader = {
+            let (ring, cursor) = (Arc::clone(&ring), Arc::clone(&waiting));
+            std::thread::spawn(move || ring.next(&cursor, 64))
+        };
+        // Lets the reader start waiting first; if load delays it, it finds
+        // the ring already finished, which cuts it the same way.
+        std::thread::sleep(Duration::from_millis(50));
+        ring.finish(false);
+        assert_eq!(reader.join().unwrap(), Next::Cut);
+        // The last bytes are delivered whole before the cut.
+        assert_eq!(drain(&ring, &behind, 2), b"last");
+        assert_eq!(ring.next(&behind, 64), Next::Cut);
+        assert_eq!(ring.next(&behind, 64), Next::Cut);
     }
 
     #[test]

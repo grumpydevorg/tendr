@@ -684,14 +684,15 @@ fn a_viewers_end_implies_the_terminal_record_and_export_gets_the_whole_recording
     assert!(export.try_wait().unwrap().is_none(), "export did not wait");
 
     touch(&sync_gate);
-    let status = export.wait().unwrap();
+    // Read before waiting: a full pipe would otherwise stall the export.
     let mut cast = String::new();
     export
         .stdout
-        .as_mut()
+        .take()
         .unwrap()
         .read_to_string(&mut cast)
         .unwrap();
+    let status = export.wait().unwrap();
     assert!(status.success());
     assert!(cast.contains("LAST-WORDS"), "{cast}");
 }
@@ -704,11 +705,15 @@ fn a_viewer_is_not_told_the_run_ended_when_its_terminal_record_cannot_be_written
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = Home::new();
     let go = root.path().join("go");
+    let (flush_key, flush_value) = run_end_flush_outlasting_load();
     start(
         &root,
         "viewer-unrecorded",
         &ticking_then(&go, "printf LAST-WORDS"),
-        &[("TENDR_TEST_FAIL", "terminal_meta")],
+        &[
+            ("TENDR_TEST_FAIL", "terminal_meta"),
+            (flush_key, &flush_value),
+        ],
     );
     let mut child = attach(&root, "viewer-unrecorded", Stdio::null(), &[]);
     let mut stdout = child.stdout.take().unwrap();
@@ -731,11 +736,15 @@ fn a_terminal_write_that_lands_on_its_retry_ends_the_viewers_normally() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let root = Home::new();
     let go = root.path().join("go");
+    let (flush_key, flush_value) = run_end_flush_outlasting_load();
     start(
         &root,
         "viewer-retried",
         &ticking_then(&go, "printf LAST-WORDS"),
-        &[("TENDR_TEST_FAIL_ONCE", "terminal_meta")],
+        &[
+            ("TENDR_TEST_FAIL_ONCE", "terminal_meta"),
+            (flush_key, &flush_value),
+        ],
     );
     let mut child = attach(&root, "viewer-retried", Stdio::null(), &[]);
     let mut stdout = child.stdout.take().unwrap();
@@ -746,6 +755,12 @@ fn a_terminal_write_that_lands_on_its_retry_ends_the_viewers_normally() {
     assert_eq!(code, Some(0), "ended normally; stderr: {stderr}");
     assert!(String::from_utf8_lossy(&out).contains("LAST-WORDS"));
     let meta = harness::wait_terminal(&root, "viewer-retried");
+    assert!(
+        session_dir(&root, "viewer-retried")
+            .join("terminal_meta.failed-once")
+            .exists(),
+        "the first terminal write was never failed, so the retry was not exercised"
+    );
     assert_eq!(meta["status"], "Exited", "{meta}");
     assert_eq!(
         meta["transition_provenance"]["evidence"][0], "sidecar_write",

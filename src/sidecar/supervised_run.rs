@@ -519,11 +519,14 @@ impl RunCore {
 
     /// Write the run's terminal record to `meta.json`, once more if the
     /// first write fails: viewers are told the run ended only if it landed.
-    /// `fault` is the test fault point of the write, applied to both tries.
+    /// `fault` is the test fault point of the write: `TENDR_TEST_FAIL` and
+    /// `TENDR_TEST_PANIC` apply to both tries, `TENDR_TEST_FAIL_ONCE` to the
+    /// first only (which leaves a marker, see [`test_fault_once`]).
     fn write_record(&mut self, fault: &str) -> Result<(), String> {
         let mut first = true;
         let mut write = || {
-            let injected = std::mem::take(&mut first) && test_fault_once(fault);
+            let injected =
+                std::mem::take(&mut first) && test_fault_once(fault, self.session.path());
             if injected {
                 return Err(format!("injected one-off fault at {fault}"));
             }
