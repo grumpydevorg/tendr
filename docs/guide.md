@@ -960,8 +960,8 @@ Some features need more:
   rather than start the session without it. `--all-updates` and
   `status`'s `pipe_reader` need 0.8.0 too; an older remote shows every update
   and no `pipe_reader`.
-- A PTY session (`start --pty`) and `attach` on a Windows host need a
-  `tendr` newer than 0.8.0 there. 0.8.0 and older fail `start --pty`.
+- A PTY session (`start --pty`) and `attach` on a Windows host need
+  `tendr` 0.9.0 or newer there. 0.8.0 and older fail `start --pty`.
 
 An older client still works against a newer remote.
 

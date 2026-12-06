@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.0 — Windows PTY sessions and attach
 
 ### Added
 
@@ -10,7 +10,7 @@
   the same frames and exit codes as on Unix. Resizes reach the child,
   Ctrl-C reaches it as a console Ctrl-C, and a stop closes its console
   first. The run is recorded as on Unix, and `tendr export` writes it as
-  asciicast. Over `--host` this needs a remote `tendr` newer than 0.8.0.
+  asciicast. Over `--host` this needs a remote `tendr` 0.9.0 or newer.
 
 ### Changed
 
@@ -26,7 +26,7 @@
   session would end with the run, unless the run was started with
   `--env-mode clean` without `--pass-env SSH_CONNECTION`. Outside SSH
   (Cargo, an IDE, a run), the session stays in such a job as before. Over
-  `--host` this needs a remote `tendr` newer than 0.8.0; 0.8.0 and older
+  `--host` this needs a remote `tendr` 0.9.0 or newer; 0.8.0 and older
   start the session inside the job.
 
 ### Fixed
