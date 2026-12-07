@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.1 — Sidecar and recording lifecycle fixes
 
 ### Changed
 
