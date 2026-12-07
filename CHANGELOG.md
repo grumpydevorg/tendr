@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.9.1 — Sidecar and recording lifecycle fixes
 
 ### Changed
 
@@ -8,13 +8,12 @@
   its viewers (their last output and end notice) after it writes the run's
   terminal event and meta, not before, so `tendr attach …; tendr status` or
   `tendr export` right after a viewer exits no longer finds the run still
-  `Running`. The terminal write is retried once. If it still fails, the
-  a viewer that keeps reading still gets all of the run's output, its last
-  bytes included, within the 2 s flush, but no end of it, and is cut off, as
-  a lost sidecar's is: a watcher exits 84, while a controller's attach still
-  exits 0, as after a lost sidecar. New connections are refused from the moment the
-  run starts to end. The run's recording may still be closing; `export` waits
-  for that.
+  `Running`. The terminal write is retried once. If it still fails, a viewer
+  that keeps reading still gets all of the run's output, its last bytes
+  included, within the 2 s flush, but no end of it, and is cut off as after a
+  lost sidecar: a watcher exits 84, while a controller's attach still exits 0.
+  New connections are refused from the moment the run starts to end. The
+  run's recording may still be closing; `export` waits for that.
 - **A PTY run's terminal `meta.json` no longer means its recording is
   final.** The sidecar now closes the recording after it writes the run's
   terminal event and terminal meta, not before, still holding the session
